@@ -74,6 +74,30 @@ if (args[0] === "--version") {
 
 describe("OpenCode CLI versions", () => {
   it.each([
+    [2, true, [], 1],
+    [2, undefined, [], 1],
+    [2, false, [], 0],
+    [1, true, [], 0],
+    [2, true, ["--auto"], 1],
+    [2, true, ["--", "--auto"], 2],
+  ] as const)("uses the expected --auto arguments for OpenCode %i with skip permissions %s", async (major, skip, extraArgs, expectedCount) => {
+    const { config } = await fixture(major, "");
+    let args: string[] = [];
+    const result = await execute({
+      runId: "fixture-run",
+      agent: { id: "agent", companyId: "company", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { ...config, dangerouslySkipPermissions: skip, extraArgs: [...extraArgs] },
+      context: {},
+      onLog: async () => {},
+      onMeta: async (meta) => { args = meta.commandArgs ?? []; },
+    });
+    expect(result.exitCode, result.errorMessage ?? "").toBe(0);
+    expect(args.filter((arg) => arg === "--auto")).toHaveLength(expectedCount);
+    if (extraArgs[0] === "--") expect(args.indexOf("--auto")).toBeLessThan(args.indexOf("--"));
+  });
+
+  it.each([
     [1, "high"],
     [2, ""],
     [2, "high"],
