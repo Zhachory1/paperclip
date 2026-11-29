@@ -107,6 +107,44 @@ agents cannot choose or spoof this field. The owner must still be an active
 non-viewer company member at each use. A standing delegation is needed only
 when a run genuinely has no responsible user.
 
+## Personal access tokens for native Git
+
+The `mcp-key` method remains tool-only unless its personal grant owner explicitly
+enables native Git access. No GitHub App installation or new token is required.
+Using the existing connection-configuration API, merge this setting into the
+current connection `config`:
+
+```json
+{
+  "githubPatGitAccess": {
+    "grantId": "<personal-grant-id>",
+    "enabled": true
+  }
+}
+```
+
+Only the authenticated human who owns that active grant can enable access.
+Agents and connection managers cannot enable another person's PAT. The connection
+must still be installed for the executing agent, and the run's accepted identity
+must select that same grant. Set `enabled` to `false` or remove the setting to
+stop future credential acquisition; this cannot revoke a token already handed
+to a command.
+
+Native Git and `gh` receive the PAT's permissions, outside MCP per-tool
+Ask-first/Off controls and resource filters. Restrict the PAT itself to approved
+repositories and permissions. Low-trust runs cannot receive it. Each acquisition
+verifies the account with GitHub's `/user` endpoint; repository access is enforced
+by GitHub, not fabricated App installation metadata. Failed verification does not
+fall back to host credentials. The existing encrypted secret is reused without
+copying its value into configuration.
+
+PAT acquisition is limited to the run-bound broker and its accepted identity;
+issue-only checkout lookups cannot acquire it. Authority, trust, grant selection,
+consent and secret access are rechecked after account verification, before export.
+The final decision and availability summary use one short database snapshot.
+Contention on that run's summary returns a retryable conflict without exporting
+the PAT; GitHub verification does not hold database locks.
+
 ## Credential lifecycle
 
 The production, staging, and development GitHub Apps deliberately disable

@@ -9,11 +9,12 @@ import {
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
-import { forbidden } from "../errors.js";
-import { captureRunCompletionIdentity, captureRunIdentity, type RunIdentityContext } from "./run-identity.js";
+import { conflict, forbidden, HttpError } from "../errors.js";
+import { captureRunCompletionIdentity, captureRunIdentity, runIdentityGithubCredentialFields, type RunIdentityContext } from "./run-identity.js";
 import {
   buildGitAuthInvocation,
   resolveManagedGitHubCredential,
+  resolveManagedGitHubIdentitySelection,
 } from "./git-credentials.js";
 import { secretService } from "./secrets.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -146,12 +147,16 @@ export async function resolveGitHubCompletionCredentials(
   if (!context || context.companyId !== run.companyId || context.status !== "accepted") {
     throw forbidden("GitHub completion requires the run's accepted identity");
   }
-  return resolveCapturedGitHubCredentials(db, run, context);
+  return resolveCapturedGitHubCredentials(db, run, context, input.issueId);
 }
 
-async function resolveCapturedGitHubCredentials(db: Db, run: GitHubCredentialRun, context: RunIdentityContext) {
+async function resolveCapturedGitHubCredentials(
+  db: Db, run: GitHubCredentialRun, context: RunIdentityContext,
+  completionIssueId?: string,
+) {
   let summary: GitHubCredentialSummary;
   let env: Record<string, string> = {};
+  const patFinal: { result?: { summary?: GitHubCredentialSummary; error?: HttpError } } = {};
   // A sponsored guest's responsible person is an internal accountability field,
   // not authorization to export that person's (or a dedicated bot's) token.
   // Re-read every policy source for each operation, including a run's retained
@@ -187,8 +192,71 @@ async function resolveCapturedGitHubCredentials(db: Db, run: GitHubCredentialRun
           typeof run.contextSnapshot?.issueId === "string"
             ? run.contextSnapshot.issueId
             : null,
+        revalidateGitHubPat: context.status === "accepted" ? async (grantId, identity, checkState) => {
+          if (typeof (db as unknown as { nestedIndex?: number }).nestedIndex === "number") {
+            patFinal.result = { error: conflict("GitHub credential authority requires a top-level transaction") };
+            return false;
+          }
+          try {
+            patFinal.result = await db.transaction(async tx => {
+              const executor = tx as unknown as Db;
+              const [held] = await tx.select().from(runIdentityContexts).where(and(
+                eq(runIdentityContexts.id, context.id), eq(runIdentityContexts.companyId, run.companyId),
+                eq(runIdentityContexts.runId, run.id), eq(runIdentityContexts.status, "accepted"),
+              )).for("no key update", { noWait: true });
+              if (!held) return { error: forbidden("GitHub run identity is unavailable") };
+              const [currentRun] = await tx.select(runIdentityGithubCredentialFields).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+                completionIssueId ? eq(heartbeatRuns.nativeIssueId, completionIssueId) : undefined,
+              )).limit(1);
+              const [pending] = await tx.select({ id: runIdentityContexts.id }).from(runIdentityContexts).where(and(
+                eq(runIdentityContexts.companyId, run.companyId), eq(runIdentityContexts.runId, run.id),
+                eq(runIdentityContexts.status, "pending"),
+              )).limit(1);
+              let finalSummary: GitHubCredentialSummary = { status: "unavailable", source: "personal", reason: "GitHub PAT access is not authorized" };
+              let error: HttpError | undefined;
+              if (!currentRun || (currentRun.status !== "running" && !(completionIssueId && currentRun.status === "succeeded"))) {
+                error = forbidden("Credential acquisition requires this agent's active run");
+              } else if (pending) {
+                error = conflict("Message acceptance is being reconciled; retry credential acquisition");
+              } else if (currentRun.activeIdentityContextId !== context.id || held.revision !== context.revision
+                || held.responsibleUserId !== context.responsibleUserId
+                || currentRun.responsibleUserId !== held.responsibleUserId) {
+                error = conflict("Run identity changed; retry credential acquisition");
+              } else if (!(await allowsGitHubCredentialExport(executor, currentRun))) {
+                finalSummary = { status: "unavailable", reason: "GitHub credentials are not available to low-trust or unverified executions; use authorized read-only tools." };
+              } else {
+                const selection = await resolveManagedGitHubIdentitySelection(executor, run.companyId, {
+                  agentId: run.agentId, allowStandingDelegation: false,
+                  responsibleUserId: context.cause === "company_default" ? null : context.responsibleUserId,
+                });
+                if (selection.grant?.id === grantId && await checkState(executor)) {
+                  finalSummary = { status: "available", source: "personal", login: identity.login,
+                    connectionId: selection.grant.connectionId, grantId, authenticationMode: "managed" };
+                }
+              }
+              await saveGitHubSummary(executor, held, finalSummary);
+              return { summary: finalSummary, error };
+            }, { isolationLevel: "repeatable read", accessMode: "read write" });
+          } catch (error) {
+            let cause: unknown = error;
+            let retryable = false;
+            for (let depth = 0; depth < 5 && cause && typeof cause === "object"; depth++) {
+              const candidate = cause as { code?: unknown; cause?: unknown };
+              if (candidate.code === "55P03" || candidate.code === "40001") { retryable = true; break; }
+              cause = candidate.cause;
+            }
+            patFinal.result = retryable
+              ? { error: conflict("GitHub credential authority changed; retry acquisition") }
+              : { summary: { status: "unavailable", reason: "GitHub credentials are temporarily unavailable" } };
+          }
+          return patFinal.result.summary?.status === "available";
+        } : undefined,
       },
     );
+    if (resolved.errorCode === "github_pat_requires_root") {
+      patFinal.result = { error: conflict("GitHub credential authority requires a top-level transaction") };
+    }
     if (resolved.credential) {
       summary = {
         status: "available",
@@ -213,7 +281,11 @@ async function resolveCapturedGitHubCredentials(db: Db, run: GitHubCredentialRun
       reason: "GitHub credentials are temporarily unavailable",
     };
   }
-  if (context) await saveGitHubSummary(db, context, summary);
+  if (patFinal.result?.error) throw patFinal.result.error;
+  if (patFinal.result?.summary?.status === "unavailable") {
+    summary = patFinal.result.summary;
+    env = {};
+  } else if (!patFinal.result) await saveGitHubSummary(db, context, summary);
   return {
     identityContextId: context?.id ?? null,
     revision: context?.revision ?? null,

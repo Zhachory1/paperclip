@@ -7,7 +7,7 @@ import { runtimeConnectionIntentRoutes } from "../routes/connection-intents.js";
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
 import { errorHandler } from "../middleware/index.js";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -15,6 +15,7 @@ import {
   companies,
   companyMemberships,
   companySecrets,
+  companySecretVersions,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -35,20 +36,26 @@ import {
 import {
   initializeRunIdentity,
   captureRunIdentity,
+  reserveSteeredIdentity,
 } from "../services/run-identity.js";
-import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
+import { resolveGitHubCompletionCredentials, resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
+import { toolAccessService } from "../services/tool-access.js";
+import type { ConnectionManagementContext } from "../services/connection-management.js";
 import {
+  createIssueGitRemoteAuthProvider,
   filterResolvedGitHubConnectionsForRun,
   resolveManagedGitHubIdentitySelection,
 } from "../services/git-credentials.js";
 
 const vault = vi.hoisted(() => ({
   resolveUserSecretValue: vi.fn(
-    async (_company: string, input: { responsibleUserId: string }) => ({
+    async (_company: string, input: { responsibleUserId: string; definitionId: string; version: number | "latest" }) => ({
       value: `test-token-${input.responsibleUserId}`,
+      manifestEntry: { secretId: "", version: 1 },
     }),
   ),
   resolveSecretValue: vi.fn(async () => "test-dedicated-token"),
+  syncUserSecretDeclarationsForTarget: vi.fn(async () => {}),
 }));
 vi.mock("../services/secrets.js", () => ({ secretService: () => vault }));
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_GITHUB_CREDENTIAL_TEST_DATABASE_URL");
@@ -67,6 +74,13 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         "paperclip-github-operation-",
       );
       db = createDb(external ?? database!.connectionString);
+      vault.resolveUserSecretValue.mockImplementation(async (companyId, input) => {
+        const [secret] = await db.select({ id: companySecrets.id, latestVersion: companySecrets.latestVersion }).from(companySecrets)
+          .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.userSecretDefinitionId, input.definitionId),
+            eq(companySecrets.ownerUserId, input.responsibleUserId))).limit(1);
+        return { value: `test-token-${input.responsibleUserId}`,
+          manifestEntry: { secretId: secret?.id ?? "", version: input.version === "latest" ? secret?.latestVersion ?? 1 : input.version } };
+      });
     }, 30_000);
     afterAll(async () => {
       await db?.$client.end({ timeout: 1 });
@@ -74,6 +88,436 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       vi.unstubAllEnvs();
     }, 60_000);
     const { seed, grant, switchTo } = githubCredentialsFixture(() => db);
+    const patGrant = async (input: Awaited<ReturnType<typeof seed>>) => {
+      const selected = await grant(input, "A");
+      await db.update(toolConnections).set({ authKind: "api_key" }).where(eq(toolConnections.id, selected.connectionId));
+      await db.insert(companySecretVersions).values({ secretId: selected.secretId, version: 1,
+        material: {}, valueSha256: "synthetic", fingerprintSha256: "synthetic", status: "current" });
+      return selected;
+    };
+    it.each(["cancel", "trust"] as const)("returns retryable conflict while the final summary is locked before %s", async change => {
+      const input = await seed(), selected = await patGrant(input);
+      const config = { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } };
+      await db.update(toolConnections).set({ config }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const locker = createDb(external ?? database!.connectionString);
+      let release!: () => void, acquired!: () => void, writing!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const locked = new Promise<void>(resolve => { acquired = resolve; });
+      const summaryStarted = new Promise<void>(resolve => { writing = resolve; });
+      let lockTask: Promise<unknown> | undefined;
+      const update = db.update.bind(db);
+      const spy = vi.spyOn(db, "update").mockImplementation(((table: Parameters<typeof db.update>[0]) => {
+        if (table === runIdentityContexts) writing();
+        return update(table);
+      }) as typeof db.update);
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        lockTask = locker.transaction(async tx => {
+          await tx.select({ id: runIdentityContexts.id }).from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)).for("update");
+          acquired(); await held;
+        });
+        await locked;
+        return Response.json({ id: 123, login: "octocat" });
+      }));
+      try {
+        const result = resolveGitHubOperationCredentials(db, input).then(value => ({ value }), error => ({ error }));
+        const first = await Promise.race([result, summaryStarted.then(() => ({ blocked: true }))]);
+        if (change === "cancel") await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, input.runId));
+        else await db.update(issues).set({ executionPolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: input.companyId, rootIssueId: input.issueId,
+            issueIds: [input.issueId], allowedAgentIds: [input.agentId], allowedToolClasses: ["git.read"] } } } }).where(eq(issues.id, input.issueId));
+        release(); await lockTask;
+        expect(first).toMatchObject({ error: { status: 409 } });
+        const saved = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId));
+        expect(saved[0].github?.status).not.toBe("available");
+        if (change === "cancel") await expect(resolveGitHubOperationCredentials(db, input)).rejects.toMatchObject({ status: 403 });
+        else expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "unavailable", env: {} });
+      } finally { release(); await lockTask; spy.mockRestore(); vi.unstubAllGlobals(); await locker.$client.end({ timeout: 1 }); }
+    }, 15_000);
+    it.each(["denied", "available"] as const)("persists only the final PAT denial when the prior summary is %s", async prior => {
+      const input = await seed(), selected = await patGrant(input);
+      const config = { sourceTemplateKey: "github", connectionMethodKey: "mcp-key" };
+      await db.update(toolConnections).set({ config: { ...config, githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const denial = { status: "unavailable" as const, source: "personal" as const, reason: "GitHub PAT access is not authorized" };
+      await db.update(runIdentityContexts).set({ github: prior === "denied" ? denial
+        : { status: "available", source: "personal", login: "old", connectionId: selected.connectionId, grantId: selected.id, authenticationMode: "managed" } }).where(eq(runIdentityContexts.runId, input.runId));
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        await db.update(toolConnections).set({ config }).where(eq(toolConnections.id, selected.connectionId));
+        return Response.json({ id: 123, login: "octocat" });
+      }));
+      try {
+        expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "unavailable", env: {} });
+        expect((await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)))[0].github).toEqual(denial);
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it.each([{ authKind: "oauth", transport: "mcp_remote" }, { authKind: "api_key", transport: "rest_api" }] as const)(
+      "denies PAT export for mismatched connection provenance %o", async provenance => {
+        const input = await seed(), selected = await patGrant(input);
+        await db.update(toolConnections).set({ ...provenance, config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+          githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+        await db.update(connectionGrants).set({ providerTenant: null,
+          credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+        }).where(eq(connectionGrants.id, selected.id));
+        vault.resolveUserSecretValue.mockClear();
+        const fetchMock = vi.fn(async () => Response.json({ id: 123, login: "octocat" }));
+        vi.stubGlobal("fetch", fetchMock);
+        try {
+          expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "unavailable", env: {} });
+          expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+          expect(fetchMock).not.toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); }
+      });
+    it.each(["secret", "version"] as const)("rejects a mismatched resolved PAT manifest %s before /user", async mismatch => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(toolConnections).set({ config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: 1 }],
+      }).where(eq(connectionGrants.id, selected.id));
+      vault.resolveUserSecretValue.mockResolvedValueOnce({ value: "test-token-A", manifestEntry: {
+        secretId: mismatch === "secret" ? randomUUID() : selected.secretId, version: mismatch === "version" ? 2 : 1,
+      } });
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      try {
+        expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "unavailable", env: {} });
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it.each(["consent", "authKind", "transport"] as const)("denies PAT when %s changes while the available summary waits", async change => {
+      const input = await seed(), selected = await patGrant(input);
+      const config = { sourceTemplateKey: "github", connectionMethodKey: "mcp-key" };
+      await db.update(toolConnections).set({ config: { ...config, githubPatGitAccess: { enabled: true, grantId: selected.id } } })
+        .where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const locker = createDb(external ?? database!.connectionString);
+      let release!: () => void, acquired!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const locked = new Promise<void>(resolve => { acquired = resolve; });
+      let lockTask: Promise<unknown> | undefined;
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        lockTask = locker.transaction(async tx => {
+          await tx.select({ id: runIdentityContexts.id }).from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)).for("update");
+          acquired();
+          await held;
+        });
+        await locked;
+        return Response.json({ id: 123, login: "octocat" });
+      }));
+      try {
+        await expect(resolveGitHubOperationCredentials(db, input)).rejects.toMatchObject({ status: 409 });
+        await db.update(toolConnections).set(change === "consent" ? { config }
+          : change === "authKind" ? { authKind: "oauth" } : { transport: "rest_api" })
+          .where(eq(toolConnections.id, selected.connectionId));
+        release();
+        await lockTask;
+        vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: 123, login: "octocat" })));
+        expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "unavailable", env: {} });
+      } finally {
+        release(); await lockTask; vi.unstubAllGlobals(); await locker.$client.end({ timeout: 1 });
+      }
+    }, 15_000);
+    it("denies issue-only PAT access before resolving secrets", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(issues).set({ responsibleUserId: "A", assigneeAgentId: input.agentId }).where(eq(issues.id, input.issueId));
+      await db.update(toolConnections).set({ config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const fetchMock = vi.fn(async () => Response.json({ id: 123, login: "octocat" }));
+      vi.stubGlobal("fetch", fetchMock);
+      vault.resolveUserSecretValue.mockClear();
+      try {
+        await expect(createIssueGitRemoteAuthProvider(db, input.companyId, input.issueId)("https://github.com/example/repo")).rejects.toThrow();
+        expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it("rejects PAT finalization inside a nested transaction", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(toolConnections).set({ config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const fetchMock = vi.fn(async () => Response.json({ id: 123, login: "octocat" }));
+      vi.stubGlobal("fetch", fetchMock);
+      vault.resolveUserSecretValue.mockClear();
+      try {
+        await expect(db.transaction(tx => resolveGitHubOperationCredentials(tx as unknown as typeof db, input))).rejects.toMatchObject({ status: 409 });
+        expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it("preserves nested OAuth credential resolution", async () => {
+      const input = await seed(), selected = await grant(input, "A");
+      expect(await db.transaction(tx => resolveGitHubOperationCredentials(tx as unknown as typeof db, input)))
+        .toMatchObject({ status: "available", grantId: selected.id });
+    });
+    it("returns a sanitized retryable conflict on final snapshot serialization failure", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(toolConnections).set({ config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const transaction = db.transaction.bind(db);
+      let final = false;
+      const spy = vi.spyOn(db, "transaction").mockImplementation(((operation, options) => {
+        if (final) {
+          expect(options).toMatchObject({ isolationLevel: "repeatable read", accessMode: "read write" });
+          return Promise.reject({ cause: { code: "40001", message: "synthetic-sensitive-error" } });
+        }
+        return transaction(operation, options);
+      }) as typeof db.transaction);
+      vi.stubGlobal("fetch", vi.fn(async () => { final = true; return Response.json({ id: 123, login: "octocat" }); }));
+      try {
+        const error = await resolveGitHubOperationCredentials(db, input).catch(value => value);
+        expect(error).toMatchObject({ status: 409 });
+        expect(JSON.stringify(error)).not.toContain("synthetic-sensitive-error");
+        expect((await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)))[0].github?.status).not.toBe("available");
+      } finally { spy.mockRestore(); vi.unstubAllGlobals(); }
+    });
+    it.each(["cancel", "pending", "switch", "responsible", "trust", "ambiguity"] as const)("rejects PAT export when %s changes during identity verification", async change => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(toolConnections).set({ config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        if (change === "cancel") await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, input.runId));
+        if (change === "switch") await switchTo(input, "B");
+        if (change === "responsible") await db.update(heartbeatRuns).set({ responsibleUserId: "B" }).where(eq(heartbeatRuns.id, input.runId));
+        if (change === "pending") {
+          const messageId = randomUUID();
+          await db.insert(issueComments).values({ id: messageId, companyId: input.companyId, issueId: input.issueId, authorUserId: "B", body: "Pending instruction" });
+          await reserveSteeredIdentity(db, { ...input, messageId });
+        }
+        if (change === "trust") await db.update(issues).set({ executionPolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: input.companyId, rootIssueId: input.issueId,
+            issueIds: [input.issueId], allowedAgentIds: [input.agentId], allowedToolClasses: ["git.read"] } } } }).where(eq(issues.id, input.issueId));
+        if (change === "ambiguity") await grant(input, "A");
+        return Response.json({ id: 123, login: "octocat" });
+      }));
+      try {
+        const result = resolveGitHubOperationCredentials(db, input);
+        if (change === "cancel" || change === "pending" || change === "switch" || change === "responsible") {
+          await expect(result).rejects.toMatchObject({ status: change === "cancel" ? 403 : 409 });
+        } else {
+          expect(await result).toMatchObject({ status: "unavailable", env: {} });
+        }
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it("revalidates PAT completion against the completed run without admitting cancelled runs", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(heartbeatRuns).set({ nativeIssueId: input.issueId, status: "succeeded" }).where(eq(heartbeatRuns.id, input.runId));
+      await db.update(toolConnections).set({ config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const fetchMock = vi.fn(async () => Response.json({ id: 123, login: "octocat" }));
+      vi.stubGlobal("fetch", fetchMock);
+      try {
+        expect(await resolveGitHubCompletionCredentials(db, input)).toMatchObject({ status: "available", grantId: selected.id });
+        fetchMock.mockImplementationOnce(async () => {
+          await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, input.runId));
+          return Response.json({ id: 123, login: "octocat" });
+        });
+        await expect(resolveGitHubCompletionCredentials(db, input)).rejects.toMatchObject({ status: 403 });
+        await expect(resolveGitHubCompletionCredentials(db, input)).rejects.toThrow();
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it("resolves an explicitly opted-in GitHub PAT through the native broker", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(toolConnections).set({
+        config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+          githubPatGitAccess: { enabled: true, grantId: selected.id } },
+      }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({
+        providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const fetchMock = vi.fn(async () => Response.json({ id: 123, login: "octocat" }));
+      vi.stubGlobal("fetch", fetchMock);
+      try {
+        const result = await resolveGitHubOperationCredentials(db, input);
+        expect(result).toMatchObject({ status: "available", login: "octocat", grantId: selected.id, connectionId: selected.connectionId });
+        expect(result.env.GH_TOKEN).toBe("test-token-A");
+        expect(fetchMock).toHaveBeenCalledWith("https://api.github.com/user", expect.objectContaining({
+          redirect: "error", headers: expect.objectContaining({ Authorization: "Bearer test-token-A" }),
+        }));
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+    it("rejects PAT consent revoked before the final snapshot while the run row is locked", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      const config = { sourceTemplateKey: "github", connectionMethodKey: "mcp-key" };
+      await db.update(toolConnections).set({ config: { ...config,
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const locker = createDb(external ?? database!.connectionString);
+      let release!: () => void, acquired!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const locked = new Promise<void>(resolve => { acquired = resolve; });
+      let lockTask: Promise<unknown> | undefined;
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        lockTask = locker.transaction(async tx => {
+          await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).for("update");
+          acquired();
+          await held;
+        });
+        await locked;
+        await db.update(toolConnections).set({ config }).where(eq(toolConnections.id, selected.connectionId));
+        return Response.json({ id: 123, login: "octocat" });
+      }));
+      try {
+        expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "unavailable", env: {} });
+      } finally {
+        release();
+        await lockTask;
+        vi.unstubAllGlobals();
+        await locker.$client.end({ timeout: 1 });
+      }
+    }, 15_000);
+    it("fails closed for PAT consent, owner, status, ambiguity and identity failures", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      const config = { sourceTemplateKey: "github", connectionMethodKey: "mcp-key" };
+      const consent = { enabled: true, grantId: selected.id };
+      await db.update(connectionGrants).set({
+        providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const fetchMock = vi.fn(async () => Response.json({ id: 123, login: "octocat" }));
+      vi.stubGlobal("fetch", fetchMock);
+      const resolve = () => resolveGitHubOperationCredentials(db, input);
+      const setConfig = (value: Record<string, unknown>) => db.update(toolConnections).set({ config: value }).where(eq(toolConnections.id, selected.connectionId));
+      try {
+        for (const value of [config, { ...config, githubPatGitAccess: { ...consent, enabled: false } },
+          { ...config, githubPatGitAccess: { ...consent, grantId: randomUUID() } },
+          { ...config, connectionMethodKey: "managed", githubPatGitAccess: consent }]) {
+          await setConfig(value);
+          vault.resolveUserSecretValue.mockClear();
+          expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+          expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+        }
+        await setConfig({ ...config, githubPatGitAccess: consent });
+        await db.update(companySecrets).set({ ownerUserId: "B" }).where(eq(companySecrets.id, selected.secretId));
+        expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+        await db.update(companySecrets).set({ ownerUserId: "A" }).where(eq(companySecrets.id, selected.secretId));
+        await db.update(companySecrets).set({ status: "disabled" }).where(eq(companySecrets.id, selected.secretId));
+        expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+        await db.update(companySecrets).set({ status: "active" }).where(eq(companySecrets.id, selected.secretId));
+        await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.companyId, input.companyId));
+        expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+        await db.update(companyMemberships).set({ status: "active" }).where(eq(companyMemberships.companyId, input.companyId));
+        await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, selected.connectionId));
+        expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+        await db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, selected.connectionId));
+        for (const status of ["revoked", "expired"] as const) {
+          await db.update(connectionGrants).set({ status }).where(eq(connectionGrants.id, selected.id));
+          expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+        }
+        await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, selected.id));
+        for (const response of [
+          new Response("secret-provider-body", { status: 401 }),
+          Response.json({ id: 0, login: "octocat" }),
+          Response.json({ id: 1, login: "bad\nlogin" }),
+          new Response("not-json"),
+        ]) {
+          fetchMock.mockResolvedValueOnce(response);
+          const result = await resolve();
+          expect(result).toMatchObject({ status: "unavailable", env: {} });
+          expect(JSON.stringify(result)).not.toContain("secret-provider-body");
+          expect(JSON.stringify(result)).not.toContain("test-token-A");
+        }
+        fetchMock.mockRejectedValueOnce(new Error("test-token-A"));
+        expect(JSON.stringify(await resolve())).not.toContain("test-token-A");
+        fetchMock.mockImplementationOnce(async () => {
+          await setConfig(config);
+          return Response.json({ id: 123, login: "octocat" });
+        });
+        expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+        await setConfig({ ...config, githubPatGitAccess: consent });
+        await grant(input, "A");
+        expect(await resolve()).toMatchObject({ status: "unavailable", env: {} });
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it("denies PAT export before secret resolution in low-trust runs", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      await db.update(toolConnections).set({ config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+        githubPatGitAccess: { enabled: true, grantId: selected.id } } }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      await db.update(issues).set({ executionPolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
+        trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: input.companyId, rootIssueId: input.issueId,
+          issueIds: [input.issueId], allowedAgentIds: [input.agentId], allowedToolClasses: ["git.read"] } } } }).where(eq(issues.id, input.issueId));
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      vault.resolveUserSecretValue.mockClear();
+      try {
+        expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "unavailable", env: {} });
+        expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally { vi.unstubAllGlobals(); }
+    });
+    it("only allows the personal grant owner to enable PAT consent through connection updates", async () => {
+      const input = await seed(), selected = await patGrant(input);
+      const config = { sourceTemplateKey: "github", connectionMethodKey: "mcp-key", url: "https://api.githubcopilot.com/mcp/" };
+      await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: null,
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.authorization", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      const svc = toolAccessService(db, { remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }] });
+      const context = (actor: ConnectionManagementContext["actor"]) => ({ actor, reauthorize: vi.fn(async () => {}) }) as unknown as ConnectionManagementContext;
+      const owner = context({ type: "board", userId: "A" });
+      const consent = { enabled: true, grantId: selected.id };
+      const optedIn = { ...config, githubPatGitAccess: consent };
+      await db.update(toolConnections).set({ authKind: "oauth" }).where(eq(toolConnections.id, selected.connectionId));
+      await expect(svc.updateConnection(selected.connectionId, { config: optedIn }, owner)).rejects.toThrow();
+      await db.update(toolConnections).set({ authKind: "api_key", transport: "rest_api" }).where(eq(toolConnections.id, selected.connectionId));
+      await expect(svc.updateConnection(selected.connectionId, { config: optedIn }, owner)).rejects.toThrow();
+      await db.update(toolConnections).set({ transport: "mcp_remote" }).where(eq(toolConnections.id, selected.connectionId));
+      for (const actor of [undefined, context({ type: "board", userId: "B", isInstanceAdmin: true }),
+        context({ type: "agent", onBehalfOfUserId: "A" })]) {
+        for (const key of ["config", "transportConfig"] as const) {
+          await expect(svc.updateConnection(selected.connectionId, { [key]: optedIn }, actor)).rejects.toThrow();
+        }
+      }
+      await expect(svc.updateConnection(selected.connectionId, { config, transportConfig: optedIn }, owner)).rejects.toThrow();
+      await expect(svc.updateConnection(selected.connectionId, { config: { ...optedIn, githubPatGitAccess: { ...consent, grantId: randomUUID() } } }, owner)).rejects.toThrow();
+      const create = { name: "injected", transport: "mcp_remote" as const, connectionPurpose: "tool" as const,
+        authKind: "none" as const, ownership: "customer" as const, connectionKind: "managed" as const, credentialSecretRefs: [] };
+      await expect(svc.createConnection(input.companyId, { ...create, config: optedIn })).rejects.toThrow();
+      await expect(svc.createConnection(input.companyId, { ...create, config, transportConfig: optedIn })).rejects.toThrow();
+      expect((await svc.updateConnection(selected.connectionId, { config: optedIn }, owner)).config?.githubPatGitAccess).toEqual(consent);
+      expect((await svc.updateConnection(selected.connectionId, { name: "renamed" })).config?.githubPatGitAccess).toEqual(consent);
+      const pause = context({ type: "board", userId: "B" });
+      pause.reauthorize = async () => { await db.update(toolConnections).set({ enabled: false, status: "disabled" }).where(eq(toolConnections.id, selected.connectionId)); };
+      await svc.updateConnection(selected.connectionId, { name: "after pause" }, pause);
+      expect((await db.select().from(toolConnections).where(eq(toolConnections.id, selected.connectionId)))[0]).toMatchObject({ enabled: false, status: "disabled" });
+      const concurrent = context({ type: "board", userId: "B" });
+      concurrent.reauthorize = async () => { await db.update(toolConnections).set({ config }).where(eq(toolConnections.id, selected.connectionId)); };
+      await expect(svc.updateConnection(selected.connectionId, { name: "stale update" }, concurrent)).rejects.toThrow("changed");
+      expect((await db.select().from(toolConnections).where(eq(toolConnections.id, selected.connectionId)))[0].config.githubPatGitAccess).toBeUndefined();
+      await svc.updateConnection(selected.connectionId, { config: optedIn }, owner);
+      expect((await svc.updateConnection(selected.connectionId, { config }, context({ type: "board", userId: "B" }))).config?.githubPatGitAccess).toBeUndefined();
+      await expect(svc.updateConnection(selected.connectionId, { config: optedIn }, context({ type: "board", userId: "B" }))).rejects.toThrow();
+    });
     it.each(["config", "transportConfig"] as const)("reads only current GitHub identity connections via %s", async location => {
       const input = await seed(), selected = await grant(input, "A");
       const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, selected.connectionId));

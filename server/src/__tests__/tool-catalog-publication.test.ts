@@ -7,6 +7,7 @@ import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
 import { assignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
+import { createToolCatalogDiscovery } from "../services/tool-access/catalog/discovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -34,6 +35,119 @@ describeDatabase("catalog publication", () => {
       if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: body.method === "initialize" ? { protocolVersion: "2025-06-18" } : { tools } }), { headers: { "content-type": "application/json" } });
     },
+  });
+  it("does not restore revoked PAT consent when generic OAuth discovery finishes", async () => {
+    const config = { url: "https://mcp.example.test/mcp",
+      githubPatGitAccess: { enabled: true, grantId: randomUUID() } };
+    await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    const discovery = createToolCatalogDiscovery(db, {
+      now: () => new Date(),
+      credentials: { resolvedRemoteEndpoint: async () => config.url },
+      vercel: {},
+      setupPolicy: { assertConnectorConnectionSetupEnabled: async () => {} },
+      requestRemoteHttpEndpoint: async () => new Response("", { status: 401, headers: { "www-authenticate": "Bearer" } }),
+      discoverOAuthEndpoints: async () => {
+        const { githubPatGitAccess: _removed, ...revoked } = config;
+        await db.update(toolConnections).set({ config: revoked, transportConfig: revoked }).where(eq(toolConnections.id, connectionId));
+        return { provider: "fixture", authorizationUrl: "https://example.test/auth", tokenUrl: "https://example.test/token", scopes: [] };
+      },
+    } as unknown as Parameters<typeof createToolCatalogDiscovery>[1]);
+    await expect(discovery.remoteTools(connection, {})).rejects.toMatchObject({ details: { code: "oauth_challenge" } });
+    const [current] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(current.config.githubPatGitAccess).toBeUndefined();
+    expect(current.transportConfig.githubPatGitAccess).toBeUndefined();
+    expect(current.config.oauth).toMatchObject({ tokenUrl: "https://example.test/token" });
+  });
+  it("rejects a GitHub PAT challenge without adopting OAuth metadata", async () => {
+    const config = { url: "https://mcp.example.test/mcp", sourceTemplateKey: "github", connectionMethodKey: "mcp-key" };
+    await db.update(toolConnections).set({ authKind: "api_key", config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    const discoverOAuthEndpoints = vi.fn(async () => ({ provider: "fixture", authorizationUrl: "https://example.test/auth", tokenUrl: "https://example.test/token", scopes: [] }));
+    const discovery = createToolCatalogDiscovery(db, {
+      now: () => new Date(), credentials: { resolvedRemoteEndpoint: async () => config.url }, vercel: {},
+      setupPolicy: { assertConnectorConnectionSetupEnabled: async () => {} },
+      requestRemoteHttpEndpoint: async () => new Response("", { status: 401, headers: { "www-authenticate": "Bearer" } }),
+      discoverOAuthEndpoints,
+    } as unknown as Parameters<typeof createToolCatalogDiscovery>[1]);
+    await expect(discovery.remoteTools(connection, {})).rejects.toMatchObject({ details: { code: "github_pat_rejected" } });
+    expect(discoverOAuthEndpoints).not.toHaveBeenCalled();
+    expect((await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId)))[0]).toMatchObject({ authKind: "api_key", config });
+  });
+  it("rejects OAuth start for the fixed GitHub PAT method", async () => {
+    const config = { url: "https://mcp.example.test/mcp", sourceTemplateKey: "github", connectionMethodKey: "mcp-key" };
+    await db.update(toolConnections).set({ authKind: "api_key", config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+    const service = toolAccessService(db);
+    await expect(service.startOAuth(companyId, connectionId, { redirectUri: "http://localhost/callback", actor: { actorType: "user", actorId: "A" } }))
+      .rejects.toMatchObject({ details: { code: "github_pat_oauth_not_supported" } });
+    expect((await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId)))[0]).toMatchObject({ authKind: "api_key", config });
+  });
+  it("does not restore revoked PAT consent during archive cleanup", async () => {
+    const config = { url: "https://mcp.example.test/mcp", sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+      githubPatGitAccess: { enabled: true, grantId: randomUUID() }, oauth: { access_token: "synthetic", clientId: "keep" } };
+    await db.update(toolConnections).set({ authKind: "api_key", config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, "transaction").mockImplementation((async (operation, options) => {
+      const result = await transaction(operation, options);
+      if ((result as { connection?: { status?: string } })?.connection?.status === "archived") {
+        const { githubPatGitAccess: _removed, ...revoked } = config;
+        await db.update(toolConnections).set({ config: { ...revoked, marker: "current" },
+          transportConfig: { ...revoked, marker: "current" } }).where(eq(toolConnections.id, connectionId));
+      }
+      return result;
+    }) as typeof db.transaction);
+    try {
+      await toolAccessService(db).archiveConnection(connectionId, companyId);
+      const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+      expect(row.config).toMatchObject({ marker: "current", oauth: { clientId: "keep" } });
+      expect(row.config.githubPatGitAccess).toBeUndefined();
+      expect(row.transportConfig.githubPatGitAccess).toBeUndefined();
+      expect((row.config.oauth as Record<string, unknown>).access_token).toBeUndefined();
+      expect((row.transportConfig.oauth as Record<string, unknown>).access_token).toBeUndefined();
+    } finally { spy.mockRestore(); }
+  });
+  it("does not restore old PAT consent after failed gallery revival", async () => {
+    const config = { url: "https://mcp.example.test/mcp", sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+      githubPatGitAccess: { enabled: true, grantId: randomUUID() } };
+    await db.update(toolConnections).set({ authKind: "api_key", status: "archived", enabled: false, config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+    const service = toolAccessService(db, { remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      remoteHttpRequest: async () => new Response("", { status: 500 }) });
+    await expect(service.connectGalleryApp(companyId, { applicationId, link: config.url, name: "Fixture connection" },
+      { actorType: "user", actorId: "A" })).rejects.toThrow();
+    const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(row.status).toBe("archived");
+    expect(row.config.githubPatGitAccess).toBeUndefined();
+    expect(row.transportConfig.githubPatGitAccess).toBeUndefined();
+  });
+  it.each([false, true])("preserves revoked PAT consent and current config after successful refresh (defaults=%s)", async enableAllByDefault => {
+    const config = { url: "https://mcp.example.test/mcp", sourceTemplateKey: "github", connectionMethodKey: "mcp-key",
+      mcpProtocolVersion: "2025-06-18", githubPatGitAccess: { enabled: true, grantId: randomUUID() }, marker: "old" };
+    await db.update(toolConnections).set({ authKind: "api_key", config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+    let revoked = false;
+    const service = toolAccessService(db, {
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      remoteHttpRequest: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (!revoked && body.method === "tools/list") {
+          revoked = true;
+          const { githubPatGitAccess: _removed, ...current } = config;
+          await db.update(toolConnections).set({ config: { ...current, marker: "new" },
+            transportConfig: { ...current, marker: "new-transport" } }).where(eq(toolConnections.id, connectionId));
+        }
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: body.method === "initialize"
+          ? { protocolVersion: "2025-06-18" } : { tools: [] } });
+      },
+    });
+    await service.refreshCatalog(connectionId, undefined, { enableAllByDefault, credentialHeaders: {} });
+    expect(revoked).toBe(true);
+    const [current] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(current.config).toMatchObject({ marker: "new" });
+    expect(current.transportConfig).toMatchObject({ marker: "new-transport" });
+    expect(current.config.githubPatGitAccess).toBeUndefined();
+    expect(current.transportConfig.githubPatGitAccess).toBeUndefined();
+    expect(current.config.quarantineNewEntries).toBe(enableAllByDefault ? false : undefined);
+    expect(current.transportConfig.quarantineNewEntries).toBe(enableAllByDefault ? false : undefined);
   });
   it.each([250, 2500])("publishes a real %i-tool catalog in bounded chunks and preserves row identities", async count => {
     const tools = Array.from({ length: count }, (_, index) => ({ name: `search_${index}`, description: "Search fixture records", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }));

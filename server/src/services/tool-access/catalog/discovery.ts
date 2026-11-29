@@ -17,7 +17,7 @@ import { BROWSER_USE_TOOLS, MCP_SKILLS_EXTENSION_ID } from "@paperclipai/shared"
 import { browserUseClient, isBrowserUseConnection } from "../../browser-use-client.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl } from "../../cognee-connection.js";
 import { isMemoryConnectorId } from "@paperclipai/shared";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES, getConnectableAppDefinition } from "@paperclipai/shared";
@@ -51,6 +51,7 @@ import {
 } from "../../mcp-http.js";
 import { logger } from "../../../middleware/logger.js";
 import { saveMcpNegotiation } from "../mcp-protocol-config.js";
+import { isGitHubPatMethod } from "../github-pat-git.js";
 import { secretService } from "../../secrets.js";
 import { agentmailApi } from "../../agentmail-api.js";
 import { createRailwayClient, discoverRailwayWorkspace, isRailwayConnection, normalizeRailwayToolName, RAILWAY_TOOLS, RAILWAY_TOOL_PREFIX, RailwayError } from "../../railway.js";
@@ -411,6 +412,11 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     }
     if (response.ok) await saveNegotiation();
     if (!response.ok) {
+      if ((response.status === 401 || response.status === 403) && isGitHubPatMethod(connection)) {
+        throw unprocessable("GitHub rejected this personal access token. Reconnect the account with a valid token.", {
+          code: "github_pat_rejected", status: response.status,
+        });
+      }
       if ((response.status === 401 || response.status === 403)
         && connection.authKind === "api_key" && isMemoryConnectorId(connection.config.sourceTemplateKey)) {
         throw unprocessable("The provider rejected this API key. Check the key and its account access, then try again.", { code: "memory_api_key_rejected" });
@@ -454,10 +460,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
           authenticate,
         );
         if (endpoints) {
-          const nextConfig = {
-            ...connection.config,
-            oauth: {
-              ...oauthConfig(connection),
+          const oauthPatch = JSON.stringify({
               provider: endpoints.provider,
               authorizationUrl: endpoints.authorizationUrl,
               tokenUrl: endpoints.tokenUrl,
@@ -475,8 +478,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
                 endpoints.clientIdMetadataDocumentSupported === true,
               issParameterSupported: endpoints.issParameterSupported === true,
               discoveredAt: new Date().toISOString(),
-            },
-          };
+          });
           await db
             .update(toolConnections)
             .set({
@@ -484,11 +486,14 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
               // is waiting on sign-in reads as OAuth everywhere rather than
               // falling back to `authKind: none` semantics.
               authKind: "oauth",
-              config: nextConfig,
-              transportConfig: nextConfig,
+              config: sql`jsonb_set(${toolConnections.config}, '{oauth}', (case when jsonb_typeof(${toolConnections.config}->'oauth') = 'object' then ${toolConnections.config}->'oauth' else '{}'::jsonb end) || ${oauthPatch}::jsonb, true)`,
+              transportConfig: sql`jsonb_set(${toolConnections.transportConfig}, '{oauth}', (case when jsonb_typeof(${toolConnections.transportConfig}->'oauth') = 'object' then ${toolConnections.transportConfig}->'oauth' else '{}'::jsonb end) || ${oauthPatch}::jsonb, true)`,
               updatedAt: new Date(),
             })
-            .where(eq(toolConnections.id, connection.id));
+            .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId),
+              sql`${toolConnections.config}->>'url' is not distinct from ${typeof connection.config.url === "string" ? connection.config.url : null}`,
+              sql`${toolConnections.config}->>'sourceTemplateKey' is not distinct from ${typeof connection.config.sourceTemplateKey === "string" ? connection.config.sourceTemplateKey : null}`,
+              sql`${toolConnections.config}->>'connectionMethodKey' is not distinct from ${typeof connection.config.connectionMethodKey === "string" ? connection.config.connectionMethodKey : null}`));
         }
         throw unprocessable("This app needs you to sign in.", {
           code: "oauth_challenge",

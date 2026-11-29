@@ -1,5 +1,6 @@
 import {
   companySecrets,
+  companySecretVersions,
   heartbeatRuns,
   issues,
   companyMemberships,
@@ -10,10 +11,11 @@ import {
   userSecretDefinitions,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
+import { githubPatGitGrantId, isGitHubPatConnection, isGitHubPatMethod, verifyGitHubPatIdentity } from "./tool-access/github-pat-git.js";
 
 /**
  * Server-side git credentials for managed project checkouts and execution-workspace base
@@ -540,13 +542,30 @@ export async function resolveManagedGitHubCredential(
     agentId?: string | null;
     allowStandingDelegation?: boolean;
     explicitGrantId?: string;
+    revalidateGitHubPat?: (grantId: string, identity: { userId: string; login: string }, checkState: (db: Db) => Promise<boolean>) => Promise<boolean>;
   },
-): Promise<{ configured: boolean; identitySource?: "personal" | "dedicated"; credential?: GitCredential; error?: string }> {
+): Promise<{ configured: boolean; identitySource?: "personal" | "dedicated"; credential?: GitCredential; error?: string; errorCode?: "github_pat_requires_root" }> {
   const selection = await resolveManagedGitHubIdentitySelection(db, companyId, context);
   if (!selection.configured) return { configured: false };
   if (!selection.grant) return { configured: true, identitySource: selection.identitySource, error: selection.error };
+  let attemptedPat = false;
   const acquire = async (selection: Awaited<ReturnType<typeof resolveManagedGitHubIdentitySelection>>) => {
     let grant = selection.grant!;
+    const [connection] = await db.select().from(toolConnections).where(and(
+      eq(toolConnections.id, grant.connectionId), eq(toolConnections.companyId, companyId),
+    )).limit(1);
+    if (!connection?.enabled || connection.status !== "active") return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub connection is unavailable" };
+    const isPat = isGitHubPatConnection(connection);
+    if (isGitHubPatMethod(connection)) {
+      attemptedPat = true;
+      if (!isPat || grant.id !== selectionGrantId) return { configured: true, identitySource: selection.identitySource, error: "GitHub PAT access is not authorized" };
+    }
+    if (isPat && (!context.revalidateGitHubPat || grant.kind !== "user" || grant.revokedAt || githubPatGitGrantId(connection.config) !== grant.id)) {
+      return { configured: true, identitySource: selection.identitySource, error: "GitHub PAT access is not authorized" };
+    }
+    if (isPat && typeof (db as unknown as { nestedIndex?: number }).nestedIndex === "number") {
+      return { configured: true, identitySource: selection.identitySource, error: "GitHub credential authority requires a top-level transaction", errorCode: "github_pat_requires_root" as const };
+    }
     if (grant.kind === "user" && grant.subjectUserId) {
       const [membership] = await db.select({ id: companyMemberships.id, role: companyMemberships.membershipRole }).from(companyMemberships).where(and(
         eq(companyMemberships.companyId, companyId),
@@ -560,7 +579,7 @@ export async function resolveManagedGitHubCredential(
     const refreshedAt = grant.providerTenant?.oauth?.refreshedAt;
     const expiryMs = typeof expiresAt === "string" ? Date.parse(expiresAt) : Number.NaN;
     const refreshedMs = typeof refreshedAt === "string" ? Date.parse(refreshedAt) : Number.NaN;
-    if (Number.isFinite(expiryMs) && (
+    if (!isPat && Number.isFinite(expiryMs) && (
       expiryMs <= Date.now() + 60 * 60_000
       || !Number.isFinite(refreshedMs)
       || refreshedMs <= Date.now() - 30 * 24 * 60 * 60_000
@@ -574,10 +593,10 @@ export async function resolveManagedGitHubCredential(
         heartbeatRunId: context.heartbeatRunId,
       });
     }
-    const accessRef = grant.credentialSecretRefs.find((ref) => ref.configPath === "oauth.access_token");
+    const accessRef = grant.credentialSecretRefs.find((ref) => ref.configPath === (isPat ? "credentials.authorization" : "oauth.access_token"));
     const github = grant.providerTenant?.github;
-    if (!accessRef || !github) return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub identity is incomplete" };
-    if (github.installationCount < 1 || github.repositoryCount < 1) {
+    if (!accessRef || (!isPat && !github)) return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub identity is incomplete" };
+    if (!isPat && github && (github.installationCount < 1 || github.repositoryCount < 1)) {
       return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub identity no longer has repository access" };
     }
     const accessContext = {
@@ -590,6 +609,7 @@ export async function resolveManagedGitHubCredential(
       responsibleUserId: context.responsibleUserId ?? null,
     };
     let token: string;
+    let resolvedPatVersion: number | undefined;
     if (grant.kind === "user") {
       if (!grant.subjectUserId || !secrets.resolveUserSecretValue) {
         return { configured: true, identitySource: selection.identitySource, error: "The personal GitHub credential cannot be resolved" };
@@ -600,6 +620,9 @@ export async function resolveManagedGitHubCredential(
         eq(companySecrets.companyId, companyId),
         eq(companySecrets.id, accessRef.secretId),
         eq(companySecrets.ownerUserId, grant.subjectUserId),
+        isPat ? eq(companySecrets.scope, "user") : undefined,
+        isPat ? eq(companySecrets.status, "active") : undefined,
+        isPat ? isNull(companySecrets.deletedAt) : undefined,
       )).limit(1);
       if (!secret?.userSecretDefinitionId) return { configured: true, identitySource: selection.identitySource, error: "The personal GitHub credential is invalid" };
       const resolved = await secrets.resolveUserSecretValue(companyId, {
@@ -609,9 +632,54 @@ export async function resolveManagedGitHubCredential(
         required: true,
       }, accessContext);
       if (!resolved) return { configured: true, identitySource: selection.identitySource, error: "The personal GitHub credential is missing" };
+      if (isPat) {
+        const manifest = resolved.manifestEntry;
+        if (manifest?.secretId !== accessRef.secretId || !Number.isSafeInteger(manifest.version) || manifest.version < 1
+          || (typeof accessRef.versionSelector === "number" && accessRef.versionSelector !== manifest.version)) {
+          return { configured: true, identitySource: selection.identitySource, error: "The personal GitHub credential is invalid" };
+        }
+        resolvedPatVersion = manifest.version;
+      }
       token = resolved.value;
     } else {
       token = await secrets.resolveSecretValue(companyId, accessRef.secretId, accessRef.versionSelector ?? "latest", { accessContext });
+    }
+    const identity = isPat ? await verifyGitHubPatIdentity(token) : github && { userId: github.userId, login: github.login };
+    if (!identity) return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub identity could not be verified" };
+    if (isPat) {
+      const checkState = async (executor: Db) => {
+        const [current] = await executor.select({ config: toolConnections.config, authKind: toolConnections.authKind,
+          transport: toolConnections.transport, refs: connectionGrants.credentialSecretRefs }).from(toolConnections)
+          .innerJoin(connectionGrants, and(eq(connectionGrants.connectionId, toolConnections.id), eq(connectionGrants.companyId, companyId)))
+          .innerJoin(toolConnectionInstalls, and(eq(toolConnectionInstalls.connectionId, toolConnections.id),
+            eq(toolConnectionInstalls.companyId, companyId), or(
+              and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+              context.agentId ? and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, context.agentId)) : undefined,
+            )))
+          .innerJoin(companySecrets, and(eq(companySecrets.id, accessRef.secretId), eq(companySecrets.companyId, companyId),
+            eq(companySecrets.ownerUserId, grant.subjectUserId!), eq(companySecrets.scope, "user"),
+            eq(companySecrets.status, "active"), isNull(companySecrets.deletedAt)))
+          .innerJoin(companySecretVersions, and(eq(companySecretVersions.secretId, accessRef.secretId),
+            eq(companySecretVersions.version, resolvedPatVersion!), ne(companySecretVersions.status, "disabled"),
+            ne(companySecretVersions.status, "destroyed"), isNull(companySecretVersions.revokedAt),
+            (accessRef.versionSelector ?? "latest") === "latest" ? eq(companySecrets.latestVersion, resolvedPatVersion!) : undefined))
+          .innerJoin(userSecretDefinitions, and(eq(userSecretDefinitions.id, companySecrets.userSecretDefinitionId),
+            eq(userSecretDefinitions.companyId, companyId), eq(userSecretDefinitions.status, "active"), isNull(userSecretDefinitions.deletedAt)))
+          .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, grant.subjectUserId!),
+            eq(companyMemberships.status, "active")))
+          .where(and(eq(toolConnections.id, grant.connectionId), eq(toolConnections.companyId, companyId),
+            eq(toolConnections.enabled, true), eq(toolConnections.status, "active"), eq(connectionGrants.id, grant.id),
+            eq(connectionGrants.status, "active"), eq(connectionGrants.kind, "user"),
+            eq(connectionGrants.subjectUserId, grant.subjectUserId!), isNull(connectionGrants.revokedAt),
+            sql`${companyMemberships.membershipRole} <> 'viewer'`)).limit(1);
+        return Boolean(current && isGitHubPatConnection(current) && githubPatGitGrantId(current.config) === grant.id
+          && current.refs.some(ref => ref.configPath === accessRef.configPath && ref.secretId === accessRef.secretId
+            && (ref.versionSelector ?? "latest") === (accessRef.versionSelector ?? "latest")));
+      };
+      if (!(await context.revalidateGitHubPat!(grant.id, identity, checkState))) {
+        return { configured: true, identitySource: selection.identitySource, error: "GitHub PAT access is not authorized" };
+      }
     }
     return {
       configured: true, identitySource: selection.identitySource,
@@ -619,14 +687,15 @@ export async function resolveManagedGitHubCredential(
         token,
         source: "managed_connection" as const,
         secretName: null,
-        githubIdentity: { userId: github.userId, login: github.login },
+        githubIdentity: identity,
         identitySource: grant.kind === "agent" ? "dedicated" as const : "personal" as const,
         connectionId: grant.connectionId,
         grantId: grant.id,
       },
     };
   };
-  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string };
+  const selectionGrantId = selection.grant.id;
+  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string; errorCode?: "github_pat_requires_root" };
   try {
     const result = await acquire(selection);
     if (result.credential) return result;
@@ -634,7 +703,7 @@ export async function resolveManagedGitHubCredential(
   } catch {
     failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable" };
   }
-  if (context.explicitGrantId) return failure;
+  if (context.explicitGrantId || attemptedPat || !selection.grant.providerTenant?.github?.userId) return failure;
   // Retry credential acquisition, never the GitHub operation. An alternate
   // authorization must still belong to this exact principal and account.
   const alternate = await resolveManagedGitHubIdentitySelection(db, companyId, {

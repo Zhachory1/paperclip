@@ -293,21 +293,13 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const updatedEntries = descriptors.map(descriptor => toCatalogEntry(catalogByName.get(descriptor.name)!));
 
     const preserveQuarantine = connectorPolicy.quarantineNewEntries;
-    const normalizedConfig = preserveQuarantine
-      ? { ...connection.config, quarantineNewEntries: true }
-      : refreshOptions.enableAllByDefault
-      ? { ...connection.config, quarantineNewEntries: false }
-      : connection.config;
-    const normalizedTransportConfig = preserveQuarantine
-      ? { ...connection.transportConfig, quarantineNewEntries: true }
-      : refreshOptions.enableAllByDefault
-      ? { ...connection.transportConfig, quarantineNewEntries: false }
-      : connection.transportConfig;
+    const quarantinePatch = preserveQuarantine ? JSON.stringify({ quarantineNewEntries: true })
+      : refreshOptions.enableAllByDefault ? JSON.stringify({ quarantineNewEntries: false }) : null;
     const [updatedConnection] = await writeToolConnectionHealthChange(db, connection, tx => tx
       .update(toolConnections)
       .set({
-        config: normalizedConfig,
-        transportConfig: normalizedTransportConfig,
+        config: quarantinePatch ? sql`${toolConnections.config} || ${quarantinePatch}::jsonb` : undefined,
+        transportConfig: quarantinePatch ? sql`${toolConnections.transportConfig} || ${quarantinePatch}::jsonb` : undefined,
         healthStatus: "ok",
         healthMessage: unavailableServices.length > 0
           ? `Actions refreshed. Google services unavailable: ${unavailableServices.join(", ")}. Other services remain available; retry refreshing actions.`
