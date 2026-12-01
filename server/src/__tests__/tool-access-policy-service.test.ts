@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -30,7 +30,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { createToolAccessDecisionCache, toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { canonicalToolArguments, signToolArguments } from "../services/tool-content-guards.js";
@@ -1527,6 +1527,184 @@ describeEmbeddedPostgres("tool access policy service", () => {
       .where(eq(toolProfileEntries.id, include!.id));
     await db.update(toolProfileEntries).set({ conditions: null }).where(eq(toolProfileEntries.id, exclude!.id));
     expect(await discover()).toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+  });
+
+  it.each(["args", "arguments"])("honors issue scope on legacy profile excludes with empty %s", async (alias) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const otherIssue = await createIssue(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const profile = await db.insert(toolProfiles).values({
+      companyId: company.id, profileKey: `profile-${randomUUID()}`, name: "Scoped exclude", defaultAction: "allow",
+    }).returning().then((rows) => rows[0]!);
+    await db.insert(toolProfileBindings).values(agentProfileBindingRow(company, profile, agent));
+    await db.insert(toolProfileEntries).values({
+      companyId: company.id, profileId: profile.id, selectorType: "tool_name", toolName: "send_email",
+      effect: "exclude", conditions: { [alias]: {}, context: { issueId: otherIssue.id } },
+    });
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const scoped = { ...input, runContext: { issueId: otherIssue.id } };
+    const permit = { decision: "allow", reasonCode: "allow_profile" };
+    const deny = { decision: "deny", reasonCode: "deny_default" };
+    await expect(svc.decide(input)).resolves.toMatchObject(permit);
+    await expect(svc.decide(scoped)).resolves.toMatchObject(deny);
+    await expect(svc.decide(scoped, { discovery: true })).resolves.toMatchObject(deny);
+    await expect(svc.decide(input, { discovery: true })).resolves.toMatchObject(permit);
+  });
+
+  it.each([
+    { label: "an include expires", effect: "include", defaultAction: "deny", bound: "endAt" },
+    { label: "an exclude activates", effect: "exclude", defaultAction: "allow", bound: "startAt" },
+  ] as const)("rechecks profile fallback when $label during the grant read", async ({ effect, defaultAction, bound }) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const profile = await db.insert(toolProfiles).values({
+      companyId: company.id, profileKey: `profile-${randomUUID()}`, name: "Timed profile", defaultAction,
+    }).returning().then((rows) => rows[0]!);
+    await db.insert(toolProfileBindings).values(agentProfileBindingRow(company, profile, agent));
+    const boundary = Date.parse("2026-06-01T12:00:00.000Z");
+    await db.insert(toolProfileEntries).values({
+      companyId: company.id, profileId: profile.id, selectorType: "tool_name", toolName: "send_email",
+      effect, conditions: { timeWindow: { [bound]: new Date(boundary).toISOString() } },
+    });
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const cache = createToolAccessDecisionCache();
+    const grantKey = `tool-grants:${company.id}:agent:${agent.id}`;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(boundary - 1);
+      await expect(svc.decide(input, { cache })).resolves.toMatchObject({ decision: "allow", reasonCode: "allow_profile" });
+      const get = cache.get.bind(cache);
+      const grantRead = get(grantKey);
+      expect(grantRead).toBeDefined();
+      cache.set(grantKey, release.promise.then(() => grantRead));
+      const lookup = vi.spyOn(cache, "get").mockImplementation((key) => {
+        if (key === grantKey) started.resolve();
+        return get(key);
+      });
+      try {
+        const pending = svc.decide(input, { cache });
+        await Promise.race([
+          started.promise,
+          pending.then(() => { throw new Error("Decision returned before checking grants"); }),
+        ]);
+        vi.setSystemTime(boundary + 1);
+        release.resolve();
+        await expect(pending).resolves.toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+      } finally {
+        release.resolve();
+        lookup.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails closed on malformed profile excludes only in their applicable discovery scope", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const otherAgent = await createAgent(db, company.id);
+    const issue = await createIssue(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const profile = await db.insert(toolProfiles).values({
+      companyId: company.id, profileKey: `profile-${randomUUID()}`, name: "Scoped malformed exclude", defaultAction: "allow",
+    }).returning().then((rows) => rows[0]!);
+    await db.insert(toolProfileBindings).values([
+      agentProfileBindingRow(company, profile, agent), agentProfileBindingRow(company, profile, otherAgent),
+    ]);
+    await db.insert(toolProfileEntries).values({
+      companyId: company.id, profileId: profile.id, selectorType: "tool_name", toolName: "send_email",
+      effect: "exclude", conditions: {
+        arguments: { fieldExists: "subject" }, actor: { agentId: agent.id }, context: { issueId: issue.id },
+      },
+    });
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const scoped = { ...input, runContext: { issueId: issue.id } };
+    const wrongActor = { ...sendEmailDecisionInput(company, otherAgent, connection, catalogEntry), runContext: scoped.runContext };
+    const permit = { decision: "allow", reasonCode: "allow_profile" };
+    const deny = { decision: "deny", reasonCode: "deny_default" };
+    await expect(svc.decide(scoped)).resolves.toMatchObject(permit);
+    await expect(svc.decide(scoped, { discovery: true })).resolves.toMatchObject(deny);
+    await expect.soft(svc.decide(input, { discovery: true }), "different issue").resolves.toMatchObject(permit);
+    await expect.soft(svc.decide(wrongActor, { discovery: true }), "different actor").resolves.toMatchObject(permit);
+
+    await db.update(toolProfiles).set({ defaultAction: "deny" }).where(eq(toolProfiles.id, profile.id));
+    await db.insert(principalPermissionGrants).values({ ...sendEmailGrantRow(company, agent), scope: {} });
+    await expect(svc.decide(scoped, { discovery: true })).resolves.toMatchObject(deny);
+    await expect.soft(svc.decide(input, { discovery: true }), "broad grant outside scope").resolves.toMatchObject({
+      decision: "allow", reasonCode: "allow_explicit_grant",
+    });
+  });
+
+  it("does not discover a profile include covered by an identical exclude in the same profile", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const otherIssue = await createIssue(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const [profile, otherProfile] = await db.insert(toolProfiles).values(["Guarded", "Independent"].map((name) => ({
+      companyId: company.id, profileKey: `profile-${randomUUID()}`, name, defaultAction: "deny" as const,
+    }))).returning();
+    await db.insert(toolProfileBindings).values([
+      agentProfileBindingRow(company, profile!, agent), agentProfileBindingRow(company, otherProfile!, agent),
+    ]);
+    const entry = { companyId: company.id, profileId: profile!.id, selectorType: "tool_name" as const, toolName: "send_email" };
+    const [exclude] = await db.insert(toolProfileEntries).values([
+      { ...entry, effect: "exclude", conditions: { args: { fieldExists: ["subject", "to", "to"], fieldIn: { subject: ["B", "A", "A"] }, fieldEquals: {} } } },
+      { ...entry, effect: "include", conditions: { arguments: { fieldExists: ["to", "subject"], fieldIn: { subject: ["A", "B"] } } } },
+    ]).returning();
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const call = (subject: string) => svc.decide({ ...input, request: { ...input.request, arguments: { subject, to: "fixture@example.test" } } });
+    const discover = () => svc.decide(input, { discovery: true });
+    const permit = { decision: "allow", reasonCode: "allow_profile" };
+    const deny = { decision: "deny", reasonCode: "deny_default" };
+    await expect(call("A")).resolves.toMatchObject(deny);
+    await expect(call("C")).resolves.toMatchObject(deny);
+    await expect.soft(discover(), "profile fallback").resolves.toMatchObject(deny);
+
+    const [askFirst] = await db.insert(toolPolicies).values({
+      companyId: company.id, name: "Ask First", policyType: "require_approval",
+      selectors: { connectionId: connection.id, toolName: "send_email" }, config: { source: "connection_intent" },
+    }).returning();
+    const approval = { decision: "require_approval", reasonCode: "requires_approval_policy" };
+    await expect.soft(discover(), "Ask First requires profile access").resolves.toMatchObject(deny);
+    await expect(call("A")).resolves.toMatchObject(deny);
+
+    const excluded = exclude!.conditions;
+    await db.update(toolProfileEntries).set({ conditions: { ...excluded, context: { issueId: otherIssue.id } } })
+      .where(eq(toolProfileEntries.id, exclude!.id));
+    await expect(discover()).resolves.toMatchObject(approval);
+    await expect(call("A")).resolves.toMatchObject(approval);
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, askFirst!.id));
+
+    await db.update(toolProfileEntries).set({ conditions: { args: { fieldEquals: { subject: "A" } } } })
+      .where(eq(toolProfileEntries.id, exclude!.id));
+    await expect(discover()).resolves.toMatchObject(permit);
+    await expect(call("A")).resolves.toMatchObject(deny);
+    await expect(call("B")).resolves.toMatchObject(permit);
+
+    await db.update(toolProfileEntries).set({ profileId: otherProfile!.id, conditions: excluded })
+      .where(eq(toolProfileEntries.id, exclude!.id));
+    await expect(discover()).resolves.toMatchObject(permit);
+    await expect(call("A")).resolves.toMatchObject(permit);
+
+    await db.update(toolProfileEntries).set({ profileId: profile!.id }).where(eq(toolProfileEntries.id, exclude!.id));
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.id, profile!.id));
+    await expect(discover()).resolves.toMatchObject(permit);
+    await expect(call("A")).resolves.toMatchObject(deny);
+    await expect(call("C")).resolves.toMatchObject(permit);
+
+    await db.update(toolProfiles).set({ defaultAction: "deny" }).where(eq(toolProfiles.id, profile!.id));
+    await db.insert(principalPermissionGrants).values(sendEmailGrantRow(company, agent));
+    const grant = { decision: "allow", reasonCode: "allow_explicit_grant" };
+    await expect(discover()).resolves.toMatchObject(grant);
+    await expect(call("A")).resolves.toMatchObject(grant);
   });
 
   it("preserves broad grants in discovery when a profile exclude depends on arguments", async () => {
