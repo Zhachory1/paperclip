@@ -685,8 +685,6 @@ export function matchEnabledToolPolicies(
   }
   const matching = [];
   for (const { policy, conditions } of selected) {
-    // Unknown arguments can satisfy a grant, but a conditional restriction
-    // cannot rule out every call. Keep the original priority order.
     const argumentMode = !discovery ? "concrete"
       : policy.policyType === "allow" || policy.policyType === "require_approval" ? "potential"
       : policy.policyType === "block" || policy.policyType === "rate_limit" ? "unconditional"
@@ -710,7 +708,6 @@ function profileEntryMatches(
   if (!selected) return false;
   const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
   if (argumentMode !== "concrete" && conditions && (conditions.arguments !== undefined || conditions.args !== undefined)) {
-    // Profile conditions can also store provenance, unlike policy conditions.
     const parsed = toolPolicyConditionsSchema.safeParse({ arguments: conditions.arguments, args: conditions.args });
     if (!parsed.success) return entry.effect === "exclude";
   }
@@ -1603,7 +1600,6 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * Decides one tool access request. Pass the same `cache` to every call of a
    * batch that shares one actor and run context (for example, one tools/list
    * response) so the batch reads the shared policy inputs once.
-   * Discovery decisions describe potential visibility, never call authority.
    */
   async function decide(
     input: ToolAccessDecisionInput,
@@ -1768,8 +1764,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // access profile governs it even with no entries (every action turned
     // off), and so does any entry that selects this action, connection or
     // application. A grant that names the action, connection or application
-    // still applies. For discovery, argument-dependent entries alone cannot
-    // govern every call. Board users keep their operator grants.
+    // still applies. Board users keep their operator grants.
     const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
       profileState.profiles.some((profile) => isConnectionAccessProfile(profile, ctx.connectionId))
       || profileState.entries.some((entry) => entry.connectionId === ctx.connectionId

@@ -3387,8 +3387,6 @@ export function createToolGatewayService(
    * Decides access for each tool of one listing. All decisions of the listing
    * share one actor and run context, so they share one read cache: a listing
    * reads the agent, run, profiles and policies once, not once per tool.
-   * Only metadata listings opt into discovery; callers that read connection
-   * content or prepare runtime resources keep concrete decisions.
    */
   async function decideToolsForListing<T extends ToolGatewayDescriptor>(
     tools: readonly T[],
