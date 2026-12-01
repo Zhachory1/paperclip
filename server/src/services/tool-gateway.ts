@@ -393,7 +393,7 @@ const DEFAULT_MCP_GATEWAY_PROTOCOL_LIMITS: McpGatewayProtocolLimitOptions = {
   sessionSetup: { windowMs: 60 * 1000, max: 30 },
 };
 const TOOL_APPROVAL_DESCRIPTION_SUFFIX =
-  "Requires human approval: calling it posts an approval card on your task and you will be woken with the result once decided.";
+  "Matching calls may require human approval. If a call posts an approval card on your task, you will be woken with the result once decided.";
 
 export type ToolGatewayProviderType =
   | "mcp_http_fixture"

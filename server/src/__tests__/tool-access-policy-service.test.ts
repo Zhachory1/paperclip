@@ -1496,7 +1496,7 @@ describeEmbeddedPostgres("tool access policy service", () => {
     }).returning().then((rows) => rows[0]!);
     await db.insert(toolProfileBindings).values(agentProfileBindingRow(company, profile, agent));
     const entry = { companyId: company.id, profileId: profile.id, selectorType: "tool_name" as const, toolName: "send_email" };
-    const [exclude] = await db.insert(toolProfileEntries).values([
+    const [exclude, include] = await db.insert(toolProfileEntries).values([
       { ...entry, effect: "exclude", conditions: { arguments: { fieldAbsent: ["subject"] } } },
       { ...entry, effect: "include", conditions: { arguments: { fieldExists: ["subject"] } } },
     ]).returning();
@@ -1517,6 +1517,13 @@ describeEmbeddedPostgres("tool access policy service", () => {
     await db.update(toolPolicies).set({ conditions: null }).where(eq(toolPolicies.id, block!.id));
     expect(await discover()).toMatchObject({ decision: "deny", reasonCode: "deny_policy_block" });
     await db.delete(toolPolicies).where(eq(toolPolicies.id, block!.id));
+    await db.update(toolProfileEntries).set({
+      conditions: { arguments: { fieldExists: ["subject"], fieldAbsent: ["subject"] } },
+    }).where(eq(toolProfileEntries.id, include!.id));
+    expect(await call(argumentsForCall)).toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+    expect(await discover()).toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+    await db.update(toolProfileEntries).set({ conditions: { arguments: { fieldExists: ["subject"] } } })
+      .where(eq(toolProfileEntries.id, include!.id));
     await db.update(toolProfileEntries).set({ conditions: null }).where(eq(toolProfileEntries.id, exclude!.id));
     expect(await discover()).toMatchObject({ decision: "deny", reasonCode: "deny_default" });
   });
@@ -1566,6 +1573,47 @@ describeEmbeddedPostgres("tool access policy service", () => {
       ...input, request: { ...input.request, arguments: { subject: "Fixture" } },
     })).resolves.toMatchObject(denial);
     await expect(svc.decide(input, { discovery: true })).resolves.toMatchObject(denial);
+  });
+
+  it.each(["allow", "require_approval"] as const)("falls back to the block for impossible %s argument guards", async (policyType) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const [positive, block] = await db.insert(toolPolicies).values([
+      { ...reviewSendPolicyRow(company, "Guarded send"), policyType, priority: 1 },
+      { ...reviewSendPolicyRow(company, "Fallback block"), policyType: "block", priority: 2 },
+    ]).returning();
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const present = { ...input, request: { ...input.request, arguments: { subject: "Fixture" } } };
+    const discover = () => svc.decide(input, { discovery: true });
+    const denial = { decision: "deny", reasonCode: "deny_policy_block", matchedPolicyIds: [block!.id] };
+    for (const args of [
+      { fieldExists: ["subject"], fieldAbsent: ["subject"] },
+      { fieldExists: ["subject.line"], fieldAbsent: ["subject"] },
+      { fieldEquals: { subject: "Fixture" }, fieldAbsent: ["subject"] },
+      { fieldMatches: { subject: "^Fixture$" }, fieldAbsent: ["subject"] },
+      { fieldMatches: { subject: "^Fixture$" }, fieldExists: ["subject.line"] },
+      { fieldIn: { subject: ["Fixture"] }, fieldAbsent: ["subject"] },
+      { fieldEquals: { subject: "Fixture" }, fieldNotEquals: { subject: "Fixture" } },
+      { fieldEquals: { subject: "Fixture" }, fieldIn: { subject: ["Other"] } },
+      { fieldIn: { subject: ["Fixture"] }, fieldNotEquals: { subject: "Fixture" } },
+      { fieldEquals: { subject: 42 }, fieldMatches: { subject: "^42$" } },
+    ]) {
+      await db.update(toolPolicies).set({ conditions: { arguments: args } }).where(eq(toolPolicies.id, positive!.id));
+      await expect(svc.decide(input)).resolves.toMatchObject(denial);
+      await expect(svc.decide(present)).resolves.toMatchObject(denial);
+      await expect(discover()).resolves.toMatchObject(denial);
+    }
+
+    await db.update(toolPolicies).set({ conditions: { arguments: {
+      fieldIn: { subject: ["Other", "Fixture"] }, fieldNotEquals: { subject: "Other" },
+      fieldExists: ["subject"], fieldAbsent: ["body"],
+    } } }).where(eq(toolPolicies.id, positive!.id));
+    const match = { decision: policyType, matchedPolicyIds: [positive!.id] };
+    await expect(discover()).resolves.toMatchObject(match);
+    await expect(svc.decide(present)).resolves.toMatchObject(match);
+    await expect(svc.decide(input)).resolves.toMatchObject(denial);
   });
 
   it("fails closed for legacy condition-bearing policies", async () => {

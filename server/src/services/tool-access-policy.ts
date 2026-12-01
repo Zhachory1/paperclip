@@ -471,7 +471,30 @@ function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolA
     fieldAbsent: listValues(condition.fieldAbsent),
   };
   if (ctx) return argumentFiltersMatch(filters, ctx);
-  return Object.values(filters.fieldMatches ?? {}).every((pattern) => compileArgumentPattern(pattern) !== null);
+  const equals = filters.fieldEquals ?? {};
+  const notEquals = filters.fieldNotEquals ?? {};
+  const inValues = filters.fieldIn ?? {};
+  const matches = filters.fieldMatches ?? {};
+  const patternPaths = Object.keys(matches);
+  const requiredPaths = new Set([
+    ...Object.keys(equals), ...Object.keys(inValues), ...patternPaths, ...(filters.fieldExists ?? []),
+  ]);
+  for (const path of requiredPaths) {
+    if (filters.fieldAbsent?.some((absent) => path === absent || path.startsWith(`${absent}.`))) return false;
+    if (patternPaths.some((parent) => path.startsWith(`${parent}.`))) return false;
+    const hasPattern = Object.hasOwn(matches, path);
+    if (hasPattern && !compileArgumentPattern(matches[path]!)) return false;
+    const hasEquals = Object.hasOwn(equals, path);
+    const allowed = Object.hasOwn(inValues, path) ? inValues[path] : undefined;
+    const candidates = hasEquals ? [equals[path]] : allowed;
+    if (candidates && !candidates.some((value) => {
+      const serialized = stableStringify(value);
+      return (!hasPattern || typeof value === "string")
+        && (!Object.hasOwn(notEquals, path) || serialized !== stableStringify(notEquals[path]))
+        && (!hasEquals || !allowed || allowed.some((member) => stableStringify(member) === serialized));
+    })) return false;
+  }
+  return true;
 }
 
 function riskRank(value: ToolRiskLevel | null): number {

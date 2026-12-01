@@ -6697,7 +6697,7 @@ rl.on("line", (line) => {
     });
 
     const listed = await gateway.listToolsForSession(session.token);
-    expect(listed).toContainEqual(expect.objectContaining({ name: toolName, description: expect.stringContaining("Requires human approval") }));
+    expect(listed).toContainEqual(expect.objectContaining({ name: toolName, description: expect.stringContaining("Matching calls may require human approval") }));
     expect(listed.find((tool) => tool.name === readTool)?.description).toBe(
       "Remote HTTP MCP fixture that echoes a message without spawning a local process.",
     );
