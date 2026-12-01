@@ -767,7 +767,7 @@ function profileEntryMatches(
   entry: typeof toolProfileEntries.$inferSelect,
   ctx: ToolAccessContext,
   argumentMode: ArgumentConditionMode = "concrete",
-): boolean {
+): boolean | string {
   const selected = entry.selectorType === "application" ? entry.applicationId === ctx.applicationId
     : entry.selectorType === "connection" ? entry.connectionId === ctx.connectionId
     : entry.selectorType === "catalog_entry" ? entry.catalogEntryId === ctx.catalogEntryId
@@ -775,11 +775,42 @@ function profileEntryMatches(
     : entry.selectorType === "risk_level" ? entry.riskLevel === ctx.riskLevel : false;
   if (!selected) return false;
   const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
-  if (argumentMode !== "concrete" && conditions && (conditions.arguments !== undefined || conditions.args !== undefined)) {
-    const parsed = toolPolicyConditionsSchema.safeParse({ arguments: conditions.arguments, args: conditions.args });
-    if (!parsed.success) return entry.effect === "exclude";
+  if (argumentMode === "concrete" || !conditions) return evaluatePolicyConditions(conditions, ctx).matched;
+
+  const { arguments: argumentsGroup, args, ...scope } = conditions;
+  if (!evaluatePolicyConditions(scope, ctx).matched) return false;
+  const isEmpty = (group: unknown) => isRecord(group) && Object.keys(group).length === 0;
+  const guards = {
+    ...(argumentsGroup !== undefined && !isEmpty(argumentsGroup) ? { arguments: argumentsGroup } : {}),
+    ...(args !== undefined && !isEmpty(args) ? { args } : {}),
+  };
+  if (Object.keys(guards).length && !toolPolicyConditionsSchema.safeParse(guards).success) return entry.effect === "exclude";
+  const guard = argumentsGroup ?? args;
+  if (!guard || isEmpty(guard)) return true;
+  if (argumentMode === "unconditional" || !argumentConditionMatches(guard, null)) return false;
+  return argumentGuardSignature(guard);
+}
+
+function profilePermits(
+  profile: typeof toolProfiles.$inferSelect,
+  entries: ReadonlyArray<typeof toolProfileEntries.$inferSelect>,
+  ctx: ToolAccessContext,
+  discovery: boolean,
+): boolean {
+  const includes: Array<true | string> = [];
+  const excludedGuards = new Set<string>();
+  for (const entry of entries) {
+    if (entry.profileId !== profile.id) continue;
+    const match = profileEntryMatches(entry, ctx, discovery ? "potential" : "concrete");
+    if (!match) continue;
+    if (entry.effect === "exclude") {
+      if (match === true) return false;
+      excludedGuards.add(match);
+    } else if (entry.effect === "include") {
+      includes.push(match);
+    }
   }
-  return evaluatePolicyConditions(conditions, ctx, undefined, argumentMode).matched;
+  return profile.defaultAction === "allow" || includes.some((match) => match === true || !excludedGuards.has(match));
 }
 
 function targetMatches(binding: typeof toolProfileBindings.$inferSelect, ctx: ToolAccessContext): boolean {
@@ -1709,13 +1740,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
     const profileState = await effectiveProfiles(ctx, cache);
     const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
-    const matchesProfileEntry = (entry: typeof toolProfileEntries.$inferSelect) => profileEntryMatches(entry, ctx,
-      !options.discovery ? "concrete" : entry.effect === "exclude" ? "unconditional" : "potential");
-    const permittedByProfile = profileState.profiles.some((profile) => {
-      const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && matchesProfileEntry(entry));
-      return !matchingEntries.some((entry) => entry.effect === "exclude")
-        && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
-    });
+    const permittedByProfile = profileState.profiles.some((profile) =>
+      profilePermits(profile, profileState.entries, ctx, options.discovery === true));
     const enabledPolicies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () => indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
     const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx, options.discovery);
@@ -1842,19 +1868,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
-    const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
-    for (const entry of profileState.entries) {
-      const list = entriesByProfile.get(entry.profileId) ?? [];
-      list.push(entry);
-      entriesByProfile.set(entry.profileId, list);
-    }
-    for (const profile of profileState.profiles) {
-      const entries = entriesByProfile.get(profile.id) ?? [];
-      const matchingEntries = entries.filter(matchesProfileEntry);
-      if (matchingEntries.some((entry) => entry.effect === "exclude")) continue;
-      if (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include")) {
-        return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
-      }
+    if (profileState.profiles.some((profile) =>
+      profilePermits(profile, profileState.entries, ctx, options.discovery === true))) {
+      return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     return decision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
