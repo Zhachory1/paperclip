@@ -30,6 +30,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
+  asBoolean,
   asString,
   asNumber,
   asStringArray,
@@ -690,6 +691,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // workspace unless the operator already selected a directory explicitly.
         const optionTerminator = extraArgs.indexOf("--");
         const extraOptionArgs = optionTerminator === -1 ? extraArgs : extraArgs.slice(0, optionTerminator);
+        if (opencodeV2 && asBoolean(config.dangerouslySkipPermissions, true) && !extraOptionArgs.includes("--auto")) {
+          args.push("--auto");
+        }
         if (!opencodeV2 && !extraOptionArgs.some((arg) => arg === "--dir" || arg.startsWith("--dir="))) {
           args.push("--dir", effectiveExecutionCwd);
         }

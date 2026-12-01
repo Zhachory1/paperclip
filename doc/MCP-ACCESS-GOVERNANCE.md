@@ -295,6 +295,11 @@ A null scope or an empty object preserves the existing unrestricted grant
 behavior. Discovery and execution evaluate the current grant. A revoked grant
 cannot authorize a later call merely because discovery previously listed it.
 
+Gateway tool lists and on-demand search can show tools whose argument guards
+could match for the current actor and task. Listing metadata is not permission
+to call: the gateway checks the actual arguments, policy, and any required
+approval on every invocation.
+
 ## Policies
 
 Policies run after profile selection. A profile decides *can this agent see the tool*; a policy decides *is this exact call allowed right now*. Policy types:

@@ -46,6 +46,7 @@ import {
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
+  toolRateLimitCounters,
   toolStdioCommandTemplates,
   toolRuntimeSlots,
   secretAccessEvents,
@@ -946,6 +947,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
         selectorType: "tool_name",
         effect: "include",
         toolName: gatewayToolName,
+        conditions: { source: "fixture", arguments: { fieldEquals: { key: "a" } } },
       });
 
       const gateway = createTestToolGatewayService(db);
@@ -1031,11 +1033,12 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
           allowedActions: ["tools/list"],
         },
       });
-      await request(app)
+      const scopedList = await request(app)
         .post(`/api/tool-gateway/gateways/${created.id}/mcp`)
         .set("authorization", `Bearer ${listOnlyToken.token}`)
         .send({ jsonrpc: "2.0", id: 4, method: "tools/list" })
         .expect(200);
+      expect(scopedList.body.result.tools).toContainEqual(expect.objectContaining({ name: gatewayToolName }));
       const scopedDenied = await request(app)
         .post(`/api/tool-gateway/gateways/${created.id}/mcp`)
         .set("authorization", `Bearer ${listOnlyToken.token}`)
@@ -3597,7 +3600,11 @@ rl.on("line", (line) => {
         connectionId: remoteTool.connection.id,
         toolName: remoteTool.catalogEntry.toolName,
       });
-      await allowToolsForAgent(db, company.id, agent.id, [targetToolName]);
+      const profile = await allowToolsForAgent(db, company.id, agent.id, []);
+      await db.insert(toolProfileEntries).values({
+        companyId: company.id, profileId: profile.id, selectorType: "tool_name",
+        effect: "include", toolName: targetToolName, conditions: { args: { fieldExists: ["key"] } },
+      });
 
       const gateway = createTestToolGatewayService(db);
       const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
@@ -3611,6 +3618,7 @@ rl.on("line", (line) => {
         parameters: { query: "kv", limit: 5 },
       });
       expect(JSON.stringify(search.result)).toContain(targetToolName);
+      expect(fake.requests).toEqual([]);
 
       const result = await gateway.executeTool({
         sessionToken: session.token,
@@ -6661,21 +6669,26 @@ rl.on("line", (line) => {
     });
   });
 
-  it("defers write-risk tool calls into issue-thread approval requests", async () => {
+  it("discovers a task-scoped guarded write but requires approval only for matching calls", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
-    const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
-    await allowToolsForAgent(db, company.id, agent.id, [
-      "mcp-remote-fixture:echo",
-      "mcp-remote-fixture:update_note",
-    ]);
-    await db.insert(toolPolicies).values({
-      companyId: company.id,
-      name: "Review note updates",
-      policyType: "require_approval",
-      selectors: { toolName: "mcp-remote-fixture:update_note" },
-      description: "Note updates require review.",
-    });
+    const { issue, project, run } = await createIssueAndRun(db, company.id, agent.id);
+    const toolName = "mcp-remote-fixture:update_note";
+    const readTool = "mcp-remote-fixture:echo";
+    await allowToolsForAgent(db, company.id, agent.id, [readTool]);
+    const pin = { pullNumber: 42, expectedHeadSha: "a".repeat(40) };
+    const parameters = { noteId: "fixture", body: "Reviewed change", ...pin };
+    const [trustRule] = await db.insert(toolPolicies).values([
+      { companyId: company.id, name: "Remembered read", policyType: "trust_rule", priority: 2,
+        selectors: { toolName: readTool, agentId: agent.id },
+        config: { trustRule: { hitCount: 0, argumentFilters: { allowAny: true } } } },
+      { companyId: company.id, name: "Rate-limit reads", policyType: "rate_limit", priority: 1,
+        selectors: { toolName: readTool }, config: { rateLimit: { limit: 1, windowSeconds: 60 } } },
+      { companyId: company.id, name: "Review pinned write", policyType: "require_approval", priority: 2,
+        selectors: { toolName }, conditions: { actor: { agentId: agent.id },
+          context: { issueId: issue.id, projectId: project.id }, arguments: { fieldEquals: pin } } },
+      { companyId: company.id, name: "Deny unpinned writes", policyType: "block", priority: 3, selectors: { toolName } },
+    ]).returning();
     const gateway = createTestToolGatewayService(db);
     const session = await gateway.createSession({
       companyId: company.id,
@@ -6683,26 +6696,50 @@ rl.on("line", (line) => {
       runId: run.id,
     });
 
-    const listedTool = (await gateway.listToolsForSession(session.token))
-      .find((tool) => tool.name === "mcp-remote-fixture:update_note");
-    expect(listedTool?.description).toBe(
-      "Remote HTTP MCP fixture that simulates a side-effecting write. Requires human approval: calling it posts an approval card on your task and you will be woken with the result once decided.",
-    );
-    expect((await gateway.listToolsForSession(session.token))
-      .find((tool) => tool.name === "mcp-remote-fixture:echo")?.description).toBe(
+    const listed = await gateway.listToolsForSession(session.token);
+    expect(listed).toContainEqual(expect.objectContaining({ name: toolName, description: expect.stringContaining("Matching calls may require human approval") }));
+    expect(listed.find((tool) => tool.name === readTool)?.description).toBe(
       "Remote HTTP MCP fixture that echoes a message without spawning a local process.",
     );
+    expect(await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id))).toEqual([]);
+    expect(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, company.id))).toEqual([]);
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id))).toEqual([]);
+    expect(await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.companyId, company.id))).toEqual([]);
+    const [unchangedTrust] = await db.select().from(toolPolicies).where(eq(toolPolicies.id, trustRule!.id));
+    expect(unchangedTrust?.config).toEqual(trustRule!.config);
 
-    await gateway.executeTool({
-      sessionToken: session.token,
-      tool: "mcp-remote-fixture:update_note",
-      parameters: { noteId: "n1", body: "review this write" },
-    }).then(
-      () => {
-        throw new Error("Expected write-risk tool call to request approval");
-      },
-      (error) => expectGatewayError(error, 409, "approval_required"),
-    );
+    const otherAgent = await createAgent(db, company.id);
+    const [otherAgentRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: otherAgent.id, invocationSource: "assignment",
+      status: "running", contextSnapshot: { issueId: issue.id, projectId: project.id },
+    }).returning();
+    const otherRun = await createIssueAndRun(db, company.id, agent.id);
+    const otherCompany = await createCompany(db);
+    const foreignAgent = await createAgent(db, otherCompany.id);
+    const foreignRun = await createIssueAndRun(db, otherCompany.id, foreignAgent.id);
+    for (const context of [
+      { companyId: company.id, agentId: otherAgent.id, runId: otherAgentRun!.id },
+      { companyId: company.id, agentId: agent.id, runId: otherRun.run.id },
+      { companyId: otherCompany.id, agentId: foreignAgent.id, runId: foreignRun.run.id },
+    ]) {
+      const unrelated = await gateway.createSession(context);
+      expect(await gateway.listToolsForSession(unrelated.token)).not.toContainEqual(expect.objectContaining({ name: toolName }));
+      await expect(gateway.executeTool({ sessionToken: unrelated.token, tool: toolName, parameters }))
+        .rejects.toMatchObject({ reasonCode: context.companyId === company.id ? "deny_policy_block" : "deny_default" });
+    }
+    await expect(gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id, projectId: otherRun.project.id }))
+      .rejects.toMatchObject({ reasonCode: "run_context_mismatch" });
+
+    const call = (args: Record<string, unknown>) =>
+      gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters: args });
+    for (const args of [
+      { noteId: parameters.noteId, body: parameters.body, pullNumber: pin.pullNumber },
+      { ...parameters, expectedHeadSha: "b".repeat(40) },
+      { ...parameters, pullNumber: 43 },
+    ]) {
+      await expect(call(args)).rejects.toMatchObject({ reasonCode: "deny_policy_block" });
+    }
+    await expect(call(parameters)).rejects.toMatchObject({ reasonCode: "approval_required" });
 
     const [actionRequest] = await db.select().from(toolActionRequests);
     const [interaction] = await db.select().from(issueThreadInteractions);
@@ -6719,6 +6756,12 @@ rl.on("line", (line) => {
       status: "pending",
       continuationPolicy: "wake_assignee",
     });
+    expect(readSignedToolArgumentsPayload({
+      signedArguments: actionRequest!.signedArguments,
+      invocationId: actionRequest!.invocationId,
+      toolName,
+      signingSecret: testToolActionSigningSecret,
+    })?.arguments).toEqual(parameters);
   });
 
   it.each([1, 2])("wraps plugin tool discovery and execution behind the same gateway policy (%i copies)", async copies => {
@@ -6768,7 +6811,15 @@ rl.on("line", (line) => {
       (error) => expectGatewayError(error, 403, "deny_default"),
     );
 
-    await allowToolsForAgent(db, company.id, agent.id, ["demo-plugin:read_status"]);
+    const profile = await allowToolsForAgent(db, company.id, agent.id, []);
+    await db.insert(toolProfileEntries).values({
+      companyId: company.id,
+      profileId: profile.id,
+      selectorType: "tool_name",
+      effect: "include",
+      toolName: "demo-plugin:read_status",
+      conditions: { arguments: { fieldEquals: { id: "1" } } },
+    });
 
     const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id, projectId: project.id });
     expect((await gateway.listToolsForSession(session.token)).filter(tool => tool.pluginId === "demo-plugin"))
@@ -6777,12 +6828,20 @@ rl.on("line", (line) => {
     await expect(gateway.listPluginToolsForAgent({ companyId: company.id, agentId: agent.id })).resolves.toEqual([
       expect.objectContaining({ name: "demo-plugin:read_status" }),
     ]);
-    await expect(gateway.executePluginTool({
+    expect(calls).toEqual([]);
+    const execute = (id: string) => gateway.executePluginTool({
       actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: run.id },
       tool: "demo-plugin:read_status",
-      parameters: { id: "1" },
+      parameters: { id },
       runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: project.id },
-    })).resolves.toMatchObject({
+    });
+    await execute("2").then(
+      () => {
+        throw new Error("Expected nonmatching plugin tool call to fail");
+      },
+      (error) => expectGatewayError(error, 403, "deny_default"),
+    );
+    await expect(execute("1")).resolves.toMatchObject({
       pluginId: "demo-plugin",
       toolName: "read_status",
       result: { content: "plugin ok", data: { ok: true } },

@@ -231,8 +231,11 @@ function trustRuleConfig(policy: typeof toolPolicies.$inferSelect) {
 }
 
 function readPath(value: unknown, path: string): unknown {
-  if (!path) return undefined;
-  return path.split(".").reduce<unknown>((current, segment) => {
+  return path ? readPathSegments(value, path.split(".")) : undefined;
+}
+
+function readPathSegments(value: unknown, segments: string[]): unknown {
+  return segments.reduce<unknown>((current, segment) => {
     if (!isRecord(current) && !Array.isArray(current)) return undefined;
     if (Array.isArray(current)) {
       const index = Number(segment);
@@ -240,6 +243,14 @@ function readPath(value: unknown, path: string): unknown {
     }
     return current[segment];
   }, value);
+}
+
+function compileArgumentPattern(pattern: string): RegExp | null {
+  try {
+    return new RegExp(pattern);
+  } catch {
+    return null;
+  }
 }
 
 function argumentFiltersMatch(filters: ToolTrustRuleArgumentFilters | null | undefined, ctx: ToolAccessContext): boolean {
@@ -266,13 +277,7 @@ function argumentFiltersMatch(filters: ToolTrustRuleArgumentFilters | null | und
     for (const [path, pattern] of Object.entries(filters.fieldMatches)) {
       const actual = readPath(ctx.arguments, path);
       if (typeof actual !== "string") return false;
-      let re: RegExp;
-      try {
-        re = new RegExp(pattern);
-      } catch {
-        return false;
-      }
-      if (!re.test(actual)) return false;
+      if (!compileArgumentPattern(pattern)?.test(actual)) return false;
     }
   }
   if (filters.fieldExists?.some((path) => readPath(ctx.arguments, path) === undefined)) return false;
@@ -459,7 +464,7 @@ function conditionRecord(value: unknown): Record<string, unknown> | null {
   return isRecord(value) && Object.keys(value).length > 0 ? value : null;
 }
 
-function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolAccessContext): boolean {
+function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolAccessContext | null): boolean {
   const filters: ToolTrustRuleArgumentFilters = {
     fieldEquals: conditionRecord(condition.fieldEquals) ?? undefined,
     fieldNotEquals: conditionRecord(condition.fieldNotEquals) ?? undefined,
@@ -468,7 +473,60 @@ function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolA
     fieldExists: listValues(condition.fieldExists),
     fieldAbsent: listValues(condition.fieldAbsent),
   };
-  return argumentFiltersMatch(filters, ctx);
+  if (ctx) return argumentFiltersMatch(filters, ctx);
+  const equals = filters.fieldEquals ?? {};
+  const notEquals = filters.fieldNotEquals ?? {};
+  const inValues = filters.fieldIn ?? {};
+  const matches = filters.fieldMatches ?? {};
+  const patternPaths = Object.keys(matches);
+  const absentPaths = new Set(filters.fieldAbsent);
+  const requiredPaths = new Set([
+    ...Object.keys(equals), ...Object.keys(inValues), ...patternPaths, ...(filters.fieldExists ?? []),
+  ]);
+  const constrainedPaths = new Set([...requiredPaths, ...Object.keys(notEquals), ...absentPaths]);
+  for (const path of requiredPaths) {
+    if (filters.fieldAbsent?.some((absent) => path === absent || path.startsWith(`${absent}.`))) return false;
+    if (patternPaths.some((parent) => path.startsWith(`${parent}.`))) return false;
+    const hasPattern = Object.hasOwn(matches, path);
+    if (hasPattern && !compileArgumentPattern(matches[path]!)) return false;
+    const hasEquals = Object.hasOwn(equals, path);
+    const allowed = Object.hasOwn(inValues, path) ? inValues[path] : undefined;
+    const candidates = hasEquals ? [equals[path]] : allowed;
+    if (!candidates) continue;
+    const prefix = `${path}.`;
+    const descendants = [...constrainedPaths].filter((child) => child.startsWith(prefix))
+      .map((child) => ({ child, segments: child.slice(prefix.length).split(".") }));
+    if (!candidates.some((value) => {
+      const serialized = stableStringify(value);
+      return (!hasPattern || typeof value === "string")
+        && (!Object.hasOwn(notEquals, path) || serialized !== stableStringify(notEquals[path]))
+        && (!hasEquals || !allowed || allowed.some((member) => stableStringify(member) === serialized))
+        && descendants.every(({ child, segments }) => {
+          const actual = readPathSegments(value, segments);
+          if (actual === undefined && requiredPaths.has(child)) return false;
+          if (actual !== undefined && absentPaths.has(child)) return false;
+          if (Object.hasOwn(matches, child) && typeof actual !== "string") return false;
+          const childValue = stableStringify(actual);
+          return (!Object.hasOwn(equals, child) || childValue === stableStringify(equals[child]))
+            && (!Object.hasOwn(notEquals, child) || childValue !== stableStringify(notEquals[child]))
+            && (!Object.hasOwn(inValues, child) || inValues[child]!.some((member) => stableStringify(member) === childValue));
+        });
+    })) return false;
+  }
+  return true;
+}
+
+function argumentGuardSignature(guard: NonNullable<ToolPolicyConditions["arguments"]>): string {
+  return stableStringify({
+    ...guard,
+    fieldEquals: guard.fieldEquals ?? {},
+    fieldNotEquals: guard.fieldNotEquals ?? {},
+    fieldMatches: guard.fieldMatches ?? {},
+    fieldIn: Object.fromEntries(Object.entries(guard.fieldIn ?? {}).map(([path, values]) =>
+      [path, [...new Set(values.map(stableStringify))].sort()])),
+    fieldExists: [...new Set(guard.fieldExists)].sort(),
+    fieldAbsent: [...new Set(guard.fieldAbsent)].sort(),
+  });
 }
 
 function riskRank(value: ToolRiskLevel | null): number {
@@ -520,20 +578,26 @@ function conditionGroupFail(group: string, reason: string): PolicyConditionEvalu
   return { matched: false, matchedGroups: [], failedGroup: group, reason };
 }
 
+type ArgumentConditionMode = "concrete" | "potential" | "unconditional";
+
 export function evaluatePolicyConditions(
   conditions: ToolPolicyConditions | null | undefined,
   ctx: ToolAccessContext,
   now = new Date(),
+  argumentMode: ArgumentConditionMode = "concrete",
 ): PolicyConditionEvaluation {
   if (!conditions || Object.keys(conditions).length === 0) return { matched: true, matchedGroups: [] };
   const matchedGroups: string[] = [];
 
   const argumentCondition = conditionRecord(conditions.arguments ?? conditions.args);
   if (argumentCondition) {
-    if (!argumentConditionMatches(argumentCondition, ctx)) {
+    if (argumentMode === "unconditional") {
+      return conditionGroupFail("arguments", "Policy condition depends on call arguments.");
+    }
+    if (!argumentConditionMatches(argumentCondition, argumentMode === "concrete" ? ctx : null)) {
       return conditionGroupFail("arguments", "Tool arguments did not satisfy the policy condition.");
     }
-    matchedGroups.push("arguments");
+    if (argumentMode === "concrete") matchedGroups.push("arguments");
   }
 
   if (conditions.actor) {
@@ -659,6 +723,7 @@ export type EnabledToolPolicyMatch =
 export function matchEnabledToolPolicies(
   index: PolicySelectorIndex<EnabledToolPolicy>,
   ctx: ToolAccessContext,
+  discovery = false,
 ): EnabledToolPolicyMatch {
   const selected = index.candidates(ctx).filter((entry) => entry.selector.matches(ctx));
   for (const entry of selected) {
@@ -674,14 +739,35 @@ export function matchEnabledToolPolicies(
     }
   }
   const matching = [];
+  const earlierBlockGuards = new Set<string>();
+  const now = discovery ? new Date() : undefined;
   for (const { policy, conditions } of selected) {
-    const conditionEvaluation = evaluatePolicyConditions(conditions, ctx);
+    const positive = policy.policyType === "allow" || policy.policyType === "require_approval";
+    const guard = discovery ? conditions?.arguments ?? conditions?.args : undefined;
+    if (guard && conditionRecord(guard)) {
+      if (policy.policyType === "block" && policy.config?.source !== "connection_intent") {
+        if (evaluatePolicyConditions(conditions, ctx, now, "potential").matched) {
+          earlierBlockGuards.add(argumentGuardSignature(guard));
+        }
+        continue;
+      }
+      if (positive && earlierBlockGuards.size && earlierBlockGuards.has(argumentGuardSignature(guard))) continue;
+    }
+    const argumentMode = !discovery ? "concrete"
+      : positive ? "potential"
+      : policy.policyType === "block" || policy.policyType === "rate_limit" ? "unconditional"
+      : "concrete";
+    const conditionEvaluation = evaluatePolicyConditions(conditions, ctx, now, argumentMode);
     if (conditionEvaluation.matched) matching.push({ policy, conditionEvaluation });
   }
   return { matching };
 }
 
-function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx: ToolAccessContext): boolean {
+function profileEntryMatches(
+  entry: typeof toolProfileEntries.$inferSelect,
+  ctx: ToolAccessContext,
+  argumentMode: ArgumentConditionMode = "concrete",
+): boolean {
   const selected = entry.selectorType === "application" ? entry.applicationId === ctx.applicationId
     : entry.selectorType === "connection" ? entry.connectionId === ctx.connectionId
     : entry.selectorType === "catalog_entry" ? entry.catalogEntryId === ctx.catalogEntryId
@@ -689,7 +775,11 @@ function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx:
     : entry.selectorType === "risk_level" ? entry.riskLevel === ctx.riskLevel : false;
   if (!selected) return false;
   const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
-  return evaluatePolicyConditions(conditions, ctx).matched;
+  if (argumentMode !== "concrete" && conditions && (conditions.arguments !== undefined || conditions.args !== undefined)) {
+    const parsed = toolPolicyConditionsSchema.safeParse({ arguments: conditions.arguments, args: conditions.args });
+    if (!parsed.success) return entry.effect === "exclude";
+  }
+  return evaluatePolicyConditions(conditions, ctx, undefined, argumentMode).matched;
 }
 
 function targetMatches(binding: typeof toolProfileBindings.$inferSelect, ctx: ToolAccessContext): boolean {
@@ -1581,10 +1671,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision } = {},
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision; discovery?: true } = {},
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
-    const result = await decideInternal(input, options, consumedRateAdmissions);
+    const result = await decideInternal(options.discovery ? { ...input, consumeRateLimit: false } : input, options, consumedRateAdmissions);
     return consumedRateAdmissions.length ? { ...result,
       policyExplanation: { ...result.policyExplanation, consumedRateAdmissions },
     } : result;
@@ -1592,7 +1682,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
+    options: NonNullable<Parameters<typeof decide>[1]>,
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
     // A decision that consumes a rate limit can also record a trust-rule hit
@@ -1619,14 +1709,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
     const profileState = await effectiveProfiles(ctx, cache);
     const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
+    const matchesProfileEntry = (entry: typeof toolProfileEntries.$inferSelect) => profileEntryMatches(entry, ctx,
+      !options.discovery ? "concrete" : entry.effect === "exclude" ? "unconditional" : "potential");
     const permittedByProfile = profileState.profiles.some((profile) => {
-      const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && profileEntryMatches(entry, ctx));
+      const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && matchesProfileEntry(entry));
       return !matchingEntries.some((entry) => entry.effect === "exclude")
         && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
     });
     const enabledPolicies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () => indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
-    const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
+    const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx, options.discovery);
     if ("unsupportedConditions" in policyMatch) {
       const { policy, issues } = policyMatch.unsupportedConditions;
       return decision(
@@ -1743,7 +1835,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // still applies. Board users keep their operator grants.
     const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
       profileState.profiles.some((profile) => isConnectionAccessProfile(profile, ctx.connectionId))
-      || profileState.entries.some((entry) => entry.connectionId === ctx.connectionId || profileEntryMatches(entry, ctx))
+      || profileState.entries.some((entry) => entry.connectionId === ctx.connectionId
+        || profileEntryMatches(entry, ctx, options.discovery ? "unconditional" : "concrete"))
     );
     if (await explicitGrant(ctx, cache, { toolTargetedOnly: governedByConnectionProfile })) {
       return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
@@ -1757,7 +1850,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
     for (const profile of profileState.profiles) {
       const entries = entriesByProfile.get(profile.id) ?? [];
-      const matchingEntries = entries.filter((entry) => profileEntryMatches(entry, ctx));
+      const matchingEntries = entries.filter(matchesProfileEntry);
       if (matchingEntries.some((entry) => entry.effect === "exclude")) continue;
       if (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include")) {
         return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
