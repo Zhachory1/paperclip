@@ -25,6 +25,7 @@ import {
   toolProfiles,
   toolRateLimitCounters,
 } from "@paperclipai/db";
+import type { ToolPolicyConditions } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -1575,6 +1576,98 @@ describeEmbeddedPostgres("tool access policy service", () => {
     await expect(svc.decide(input, { discovery: true })).resolves.toMatchObject(denial);
   });
 
+  it.each(["allow", "require_approval"] as const)("does not discover a %s policy covered by an earlier identical block", async (policyType) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const profile = await db.insert(toolProfiles).values({
+      companyId: company.id, profileKey: `profile-${randomUUID()}`, name: "Default deny", defaultAction: "deny",
+    }).returning().then((rows) => rows[0]!);
+    await db.insert(toolProfileBindings).values(agentProfileBindingRow(company, profile, agent));
+    const blockArgs = {
+      fieldIn: { subject: ["Fixture", "Other", "Fixture"], to: ["fixture@example.test"] },
+      fieldExists: ["subject", "to", "subject"],
+      fieldAbsent: ["cc", "bcc", "cc"],
+      fieldEquals: { labels: ["one", "two"], metadata: { lang: "en", tag: "test" } },
+    };
+    const positiveArgs = {
+      fieldEquals: { metadata: { tag: "test", lang: "en" }, labels: ["one", "two"] },
+      fieldAbsent: ["bcc", "cc"],
+      fieldExists: ["to", "subject"],
+      fieldIn: { to: ["fixture@example.test"], subject: ["Other", "Fixture"] },
+    };
+    const [block, positive] = await db.insert(toolPolicies).values([
+      { ...reviewSendPolicyRow(company, "Guarded block"), policyType: "block", priority: 1,
+        conditions: { args: blockArgs } },
+      { ...reviewSendPolicyRow(company, "Guarded send"), policyType, priority: 2,
+        conditions: { arguments: positiveArgs } },
+    ]).returning();
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const discover = () => svc.decide(input, { discovery: true });
+    const call = (args: Record<string, unknown>) => svc.decide({ ...input, request: { ...input.request, arguments: args } });
+    const witness = { subject: "Fixture", to: "fixture@example.test", ...positiveArgs.fieldEquals };
+    const blocked = { decision: "deny", reasonCode: "deny_policy_block", matchedPolicyIds: [block!.id] };
+    const permitted = { decision: policyType, matchedPolicyIds: [positive!.id] };
+
+    await expect(call(witness)).resolves.toMatchObject(blocked);
+    await expect(discover()).resolves.toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+
+    const omitted = { fieldExists: ["subject"] };
+    for (const field of ["fieldEquals", "fieldNotEquals", "fieldMatches"] as const) {
+      const empty = { ...omitted, [field]: {} };
+      for (const [blockGuard, positiveGuard, emptySide] of [
+        [empty, omitted, "block"],
+        [omitted, empty, "positive"],
+      ] as const) {
+        await db.update(toolPolicies).set({ conditions: { arguments: blockGuard } }).where(eq(toolPolicies.id, block!.id));
+        await db.update(toolPolicies).set({ conditions: { arguments: positiveGuard } }).where(eq(toolPolicies.id, positive!.id));
+        await expect(call(witness)).resolves.toMatchObject(blocked);
+        await expect.soft(discover(), `empty ${field} on ${emptySide}`).resolves.toMatchObject({
+          decision: "deny", reasonCode: "deny_default",
+        });
+      }
+    }
+    await db.update(toolPolicies).set({ conditions: { args: blockArgs } }).where(eq(toolPolicies.id, block!.id));
+    await db.update(toolPolicies).set({ conditions: { arguments: positiveArgs } }).where(eq(toolPolicies.id, positive!.id));
+
+    await db.update(toolPolicies).set({ priority: 3 }).where(eq(toolPolicies.id, block!.id));
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call(witness)).resolves.toMatchObject(permitted);
+
+    await db.update(toolPolicies).set({
+      priority: 1, conditions: { arguments: blockArgs, context: { requireIssue: true } },
+    }).where(eq(toolPolicies.id, block!.id));
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call(witness)).resolves.toMatchObject(permitted);
+
+    await db.update(toolPolicies).set({ conditions: { arguments: {
+      ...blockArgs, fieldIn: { ...blockArgs.fieldIn, subject: ["Other"] },
+    } } }).where(eq(toolPolicies.id, block!.id));
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call(witness)).resolves.toMatchObject(permitted);
+    await expect(call({ ...witness, subject: "Other" })).resolves.toMatchObject(blocked);
+
+    await db.update(toolPolicies).set({ conditions: { arguments: {
+      ...blockArgs, fieldEquals: { ...blockArgs.fieldEquals, labels: ["two", "one"] },
+    } } }).where(eq(toolPolicies.id, block!.id));
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call(witness)).resolves.toMatchObject(permitted);
+
+    await db.update(toolPolicies).set({ conditions: { arguments: blockArgs } }).where(eq(toolPolicies.id, block!.id));
+    await db.update(toolPolicies).set({ conditions: null }).where(eq(toolPolicies.id, positive!.id));
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call({ subject: "Outside" })).resolves.toMatchObject(permitted);
+    await expect(call(witness)).resolves.toMatchObject(blocked);
+
+    await db.update(toolPolicies).set({ conditions: { arguments: positiveArgs } }).where(eq(toolPolicies.id, positive!.id));
+    await db.insert(principalPermissionGrants).values({ ...sendEmailGrantRow(company, agent), scope: {} });
+    const grant = { decision: "allow", reasonCode: "allow_explicit_grant" };
+    await expect(discover()).resolves.toMatchObject(grant);
+    await expect(call({ subject: "Outside" })).resolves.toMatchObject(grant);
+    await expect(call(witness)).resolves.toMatchObject(blocked);
+  });
+
   it.each(["allow", "require_approval"] as const)("falls back to the block for impossible %s argument guards", async (policyType) => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -1614,6 +1707,73 @@ describeEmbeddedPostgres("tool access policy service", () => {
     await expect(discover()).resolves.toMatchObject(match);
     await expect(svc.decide(present)).resolves.toMatchObject(match);
     await expect(svc.decide(input)).resolves.toMatchObject(denial);
+  });
+
+  it.each(["allow", "require_approval"] as const)("checks finite parent candidates of %s argument guards against all descendants", async (policyType) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const [positive, block] = await db.insert(toolPolicies).values([
+      { ...reviewSendPolicyRow(company, "Guarded send"), policyType, priority: 1 },
+      { ...reviewSendPolicyRow(company, "Fallback block"), policyType: "block", priority: 2 },
+    ]).returning();
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const call = (subject: unknown) => svc.decide({ ...input, request: { ...input.request, arguments: { subject } } });
+    const discover = () => svc.decide(input, { discovery: true });
+    const denial = { decision: "deny", reasonCode: "deny_policy_block", matchedPolicyIds: [block!.id] };
+    const permitted = { decision: policyType, matchedPolicyIds: [positive!.id] };
+    const updateGuard = (args: NonNullable<ToolPolicyConditions["arguments"]>) =>
+      db.update(toolPolicies).set({ conditions: { arguments: args } }).where(eq(toolPolicies.id, positive!.id));
+    const nestedGuard = {
+      fieldExists: ["subject.lines..text"],
+      fieldIn: { "subject.lines.0.code": ["ready", "steady"] },
+      fieldEquals: { "subject.lines.0.data": { version: 1 } },
+      fieldNotEquals: { "subject.lines.0.flag": "bad" },
+      fieldAbsent: ["subject.lines.0.hidden"],
+      fieldMatches: { "subject.lines.0.text": "^Fixture$" },
+    };
+    const valid = { lines: [{ text: "Fixture", code: "ready", data: { version: 1 } }] };
+    const record = valid.lines[0]!;
+    const incompatible = [
+      { lines: [{ ...record, code: "wrong" }] },
+      { lines: [{ ...record, data: { version: 2 } }] },
+      { lines: [{ ...record, flag: "bad" }] },
+      { lines: [{ ...record, hidden: true }] },
+      { lines: [{ ...record, text: 42 }] },
+      { lines: [{ code: "ready", data: { version: 1 } }] },
+    ];
+
+    await updateGuard({ fieldEquals: { subject: 42 }, fieldExists: ["subject.line"] });
+    await expect(call(42)).resolves.toMatchObject(denial);
+    await expect(discover()).resolves.toMatchObject(denial);
+
+    await updateGuard({ fieldIn: { subject: [42, null] }, fieldEquals: { "subject.line": "Fixture" } });
+    await expect(call(42)).resolves.toMatchObject(denial);
+    await expect(call(null)).resolves.toMatchObject(denial);
+    await expect(discover()).resolves.toMatchObject(denial);
+
+    for (const subject of incompatible) {
+      await updateGuard({ ...nestedGuard, fieldEquals: { ...nestedGuard.fieldEquals, subject } });
+      await expect(call(subject)).resolves.toMatchObject(denial);
+      await expect(discover()).resolves.toMatchObject(denial);
+    }
+    await updateGuard({ ...nestedGuard, fieldIn: { ...nestedGuard.fieldIn, subject: incompatible } });
+    await expect(discover()).resolves.toMatchObject(denial);
+
+    await updateGuard({ ...nestedGuard, fieldIn: { ...nestedGuard.fieldIn, subject: [...incompatible, valid] } });
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call(valid)).resolves.toMatchObject(permitted);
+
+    await updateGuard({
+      fieldExists: ["subject."], fieldEquals: { subject: ["Fixture"], "subject.": "Fixture" },
+    });
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call(["Fixture"])).resolves.toMatchObject(permitted);
+
+    await updateGuard({ fieldEquals: { subject: 42 }, fieldAbsent: ["subject.line"], fieldNotEquals: { "subject.line": "Fixture" } });
+    await expect(discover()).resolves.toMatchObject(permitted);
+    await expect(call(42)).resolves.toMatchObject(permitted);
   });
 
   it("fails closed for legacy condition-bearing policies", async () => {

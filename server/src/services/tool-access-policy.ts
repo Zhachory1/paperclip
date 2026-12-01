@@ -231,8 +231,11 @@ function trustRuleConfig(policy: typeof toolPolicies.$inferSelect) {
 }
 
 function readPath(value: unknown, path: string): unknown {
-  if (!path) return undefined;
-  return path.split(".").reduce<unknown>((current, segment) => {
+  return path ? readPathSegments(value, path.split(".")) : undefined;
+}
+
+function readPathSegments(value: unknown, segments: string[]): unknown {
+  return segments.reduce<unknown>((current, segment) => {
     if (!isRecord(current) && !Array.isArray(current)) return undefined;
     if (Array.isArray(current)) {
       const index = Number(segment);
@@ -476,9 +479,11 @@ function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolA
   const inValues = filters.fieldIn ?? {};
   const matches = filters.fieldMatches ?? {};
   const patternPaths = Object.keys(matches);
+  const absentPaths = new Set(filters.fieldAbsent);
   const requiredPaths = new Set([
     ...Object.keys(equals), ...Object.keys(inValues), ...patternPaths, ...(filters.fieldExists ?? []),
   ]);
+  const constrainedPaths = new Set([...requiredPaths, ...Object.keys(notEquals), ...absentPaths]);
   for (const path of requiredPaths) {
     if (filters.fieldAbsent?.some((absent) => path === absent || path.startsWith(`${absent}.`))) return false;
     if (patternPaths.some((parent) => path.startsWith(`${parent}.`))) return false;
@@ -487,14 +492,41 @@ function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolA
     const hasEquals = Object.hasOwn(equals, path);
     const allowed = Object.hasOwn(inValues, path) ? inValues[path] : undefined;
     const candidates = hasEquals ? [equals[path]] : allowed;
-    if (candidates && !candidates.some((value) => {
+    if (!candidates) continue;
+    const prefix = `${path}.`;
+    const descendants = [...constrainedPaths].filter((child) => child.startsWith(prefix))
+      .map((child) => ({ child, segments: child.slice(prefix.length).split(".") }));
+    if (!candidates.some((value) => {
       const serialized = stableStringify(value);
       return (!hasPattern || typeof value === "string")
         && (!Object.hasOwn(notEquals, path) || serialized !== stableStringify(notEquals[path]))
-        && (!hasEquals || !allowed || allowed.some((member) => stableStringify(member) === serialized));
+        && (!hasEquals || !allowed || allowed.some((member) => stableStringify(member) === serialized))
+        && descendants.every(({ child, segments }) => {
+          const actual = readPathSegments(value, segments);
+          if (actual === undefined && requiredPaths.has(child)) return false;
+          if (actual !== undefined && absentPaths.has(child)) return false;
+          if (Object.hasOwn(matches, child) && typeof actual !== "string") return false;
+          const childValue = stableStringify(actual);
+          return (!Object.hasOwn(equals, child) || childValue === stableStringify(equals[child]))
+            && (!Object.hasOwn(notEquals, child) || childValue !== stableStringify(notEquals[child]))
+            && (!Object.hasOwn(inValues, child) || inValues[child]!.some((member) => stableStringify(member) === childValue));
+        });
     })) return false;
   }
   return true;
+}
+
+function argumentGuardSignature(guard: NonNullable<ToolPolicyConditions["arguments"]>): string {
+  return stableStringify({
+    ...guard,
+    fieldEquals: guard.fieldEquals ?? {},
+    fieldNotEquals: guard.fieldNotEquals ?? {},
+    fieldMatches: guard.fieldMatches ?? {},
+    fieldIn: Object.fromEntries(Object.entries(guard.fieldIn ?? {}).map(([path, values]) =>
+      [path, [...new Set(values.map(stableStringify))].sort()])),
+    fieldExists: [...new Set(guard.fieldExists)].sort(),
+    fieldAbsent: [...new Set(guard.fieldAbsent)].sort(),
+  });
 }
 
 function riskRank(value: ToolRiskLevel | null): number {
@@ -707,12 +739,25 @@ export function matchEnabledToolPolicies(
     }
   }
   const matching = [];
+  const earlierBlockGuards = new Set<string>();
+  const now = discovery ? new Date() : undefined;
   for (const { policy, conditions } of selected) {
+    const positive = policy.policyType === "allow" || policy.policyType === "require_approval";
+    const guard = discovery ? conditions?.arguments ?? conditions?.args : undefined;
+    if (guard && conditionRecord(guard)) {
+      if (policy.policyType === "block" && policy.config?.source !== "connection_intent") {
+        if (evaluatePolicyConditions(conditions, ctx, now, "potential").matched) {
+          earlierBlockGuards.add(argumentGuardSignature(guard));
+        }
+        continue;
+      }
+      if (positive && earlierBlockGuards.size && earlierBlockGuards.has(argumentGuardSignature(guard))) continue;
+    }
     const argumentMode = !discovery ? "concrete"
-      : policy.policyType === "allow" || policy.policyType === "require_approval" ? "potential"
+      : positive ? "potential"
       : policy.policyType === "block" || policy.policyType === "rate_limit" ? "unconditional"
       : "concrete";
-    const conditionEvaluation = evaluatePolicyConditions(conditions, ctx, undefined, argumentMode);
+    const conditionEvaluation = evaluatePolicyConditions(conditions, ctx, now, argumentMode);
     if (conditionEvaluation.matched) matching.push({ policy, conditionEvaluation });
   }
   return { matching };
