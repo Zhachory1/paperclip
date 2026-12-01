@@ -579,6 +579,17 @@ const runIdentityProjectFields = {
       else '{}'::jsonb end else null end`,
 };
 
+export const runIdentityGithubCredentialFields = {
+  ...getTableColumns(heartbeatRuns),
+  contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
+    then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
+      'taskId', ${heartbeatRuns.contextSnapshot}->'taskId', 'projectId', ${heartbeatRuns.contextSnapshot}->'projectId',
+      'executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy') else null end`,
+  runnerProfileJson: sql<Record<string, unknown> | null>`null`,
+  resultJson: sql<Record<string, unknown> | null>`null`,
+  stdoutExcerpt: sql<string | null>`null`, stderrExcerpt: sql<string | null>`null`,
+};
+
 type FullIdentityRun = typeof heartbeatRuns.$inferSelect;
 type IdentityRun = Pick<FullIdentityRun, keyof typeof runIdentityFields>;
 type TaskIdentityRun = Pick<FullIdentityRun, keyof typeof runIdentityTaskFields>;
@@ -620,16 +631,7 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
         options?.readScope === "task_authorization" ? runIdentityTaskFields :
         options?.readScope === "token_broker" ? runIdentityBrokerFields :
         options?.readScope === "project_execution" ? runIdentityProjectFields :
-        options?.readScope === "github_credentials" || options?.readScope === "request_authentication" ? {
-        ...getTableColumns(heartbeatRuns),
-        contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-          then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
-            'taskId', ${heartbeatRuns.contextSnapshot}->'taskId', 'projectId', ${heartbeatRuns.contextSnapshot}->'projectId',
-            'executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy') else null end`,
-        runnerProfileJson: sql<Record<string, unknown> | null>`null`,
-        resultJson: sql<Record<string, unknown> | null>`null`,
-        stdoutExcerpt: sql<string | null>`null`, stderrExcerpt: sql<string | null>`null`,
-      } : getTableColumns(heartbeatRuns))
+        options?.readScope === "github_credentials" || options?.readScope === "request_authentication" ? runIdentityGithubCredentialFields : getTableColumns(heartbeatRuns))
       .from(heartbeatRuns)
       .where(
         and(

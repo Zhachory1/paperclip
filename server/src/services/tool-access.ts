@@ -43,6 +43,8 @@ import { createVercelOAuthCallback } from "./tool-access/oauth/vercel-callback.j
 import { createOAuthAccessFinalization } from "./tool-access/oauth/access-finalization.js";
 import { createVercelCredentialService, vercelConnectHttpError } from "./tool-access/vercel-credentials.js";
 import { createConnectionCredentialAccess } from "./tool-access/credential-access.js";
+import { githubPatGitGrantId, isGitHubPatConnection } from "./tool-access/github-pat-git.js";
+import { isDeepStrictEqual } from "node:util";
 
 import { createOAuthCredentialStore, actorForSecret } from "./tool-access/oauth/credential-store.js";
 import { managedConnectorProfile } from "./tool-access/oauth/client-settings.js";
@@ -116,7 +118,7 @@ import { and, asc, desc, eq, inArray, max, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { AppDefinition, ConnectionGrantKind, CreateToolApplication, CreateToolConnection, ConnectToolApp, ConnectToolAppResult, CreateToolStdioCommandTemplate, FinishToolApp, FinishToolAppResult, CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, DeploymentExposure, DeploymentMode, ImportMcpJson, McpConnectionCredentialRef, McpJsonImportPreview, ToolApplication, ToolCatalogEntry, ToolCatalogRefreshResult, ToolConnection, ToolConnectionInstall, ToolConnectionHealthCheckResult, ToolConnectionAuthKind, ToolConnectionCredentialPolicy, ToolConnectionCredentialSource, ToolConnectionTransport, ToolAppMetadataPreflightResult, ToolExampleInstallResult, ToolExampleSmokeCheck, ToolExampleSmokeResult, ToolExampleSummary, ToolProfileBinding, ToolProfileEntry, ToolPolicyDecision, ToolStdioCommandTemplate, UpdateToolApplication, UpdateToolConnection, VercelConnectCredentialReference } from "@paperclipai/shared";
-import { connectionSourceSlug, isPluginAppSlug, parsePluginAppSlug, getAppDefinitionForUrl, getAvailableConnectionMethods, getConnectableAppDefinition, recommendedDefaultsForApp, type ConnectionMethodDef } from "@paperclipai/shared";
+import { connectionSourceSlug, isPluginAppSlug, isUuidLike, parsePluginAppSlug, getAppDefinitionForUrl, getAvailableConnectionMethods, getConnectableAppDefinition, recommendedDefaultsForApp, type ConnectionMethodDef } from "@paperclipai/shared";
 import {
   checkMcpRemoteHeaderName,
   checkMcpRemoteHeaderValue,
@@ -3150,6 +3152,8 @@ export function toolAccessService(
             );
             if (connectionMutationIsStillCurrent) {
               await notifyToolConnectionHealth(tx, revivedConnectionPrevious);
+              const { githubPatGitAccess: _configConsent, ...rollbackConfig } = revivedConnectionPrevious.config;
+              const { githubPatGitAccess: _transportConsent, ...rollbackTransportConfig } = revivedConnectionPrevious.transportConfig;
               await tx
                 .update(toolConnections)
                 .set({
@@ -3158,8 +3162,8 @@ export function toolAccessService(
                   transport: revivedConnectionPrevious.transport,
                   status: revivedConnectionPrevious.status,
                   enabled: revivedConnectionPrevious.enabled,
-                  config: revivedConnectionPrevious.config,
-                  transportConfig: revivedConnectionPrevious.transportConfig,
+                  config: rollbackConfig,
+                  transportConfig: rollbackTransportConfig,
                   credentialRefs: revivedConnectionPrevious.credentialRefs,
                   credentialSecretRefs:
                     revivedConnectionPrevious.credentialSecretRefs,
@@ -4802,6 +4806,9 @@ export function toolAccessService(
       actor?: ActorInfo,
     ): Promise<ToolConnection> => {
       await actor?.managementContext?.reauthorize();
+      if (asRecord(input.config?.githubPatGitAccess).enabled === true || asRecord(input.transportConfig?.githubPatGitAccess).enabled === true) {
+        throw forbidden("GitHub PAT Git access must be authorized after creating the connection");
+      }
       let applicationId = input.applicationId;
       let applicationNamespace = input.applicationName ?? input.name;
       const transport = input.transport;
@@ -4938,6 +4945,31 @@ export function toolAccessService(
       const config = normalizeGoogleSheetsConnectionConfig(
         input.config ?? input.transportConfig ?? existing.config,
       );
+      const nextConsent = config.githubPatGitAccess;
+      const transportConsent = input.transportConfig?.githubPatGitAccess;
+      if (asRecord(transportConsent).enabled === true && !isDeepStrictEqual(transportConsent, nextConsent)) {
+        throw forbidden("GitHub PAT Git access must be configured on the connection");
+      }
+      if (asRecord(nextConsent).enabled === true && (
+        !isDeepStrictEqual(nextConsent, existing.config.githubPatGitAccess)
+        || !isGitHubPatConnection(existing)
+        || !isGitHubPatConnection({ ...existing, config })
+      )) {
+        const grantId = githubPatGitGrantId(config);
+        const board = managementContext?.actor;
+        if (!isGitHubPatConnection({ ...existing, config }) || !grantId || !isUuidLike(grantId)
+          || board?.type !== "board" || !board.userId) {
+          throw forbidden("Only the GitHub PAT owner can authorize Git access");
+        }
+        const [grant] = await db.select().from(connectionGrants).where(and(
+          eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, existing.companyId),
+          eq(connectionGrants.connectionId, existing.id), eq(connectionGrants.kind, "user"),
+          eq(connectionGrants.status, "active"), eq(connectionGrants.subjectUserId, board.userId),
+        )).limit(1);
+        if (!grant || grant.revokedAt || !grant.credentialSecretRefs.some(ref => ref.configPath === "credentials.authorization")) {
+          throw forbidden("Only the GitHub PAT owner can authorize Git access");
+        }
+      }
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
         if (app) normalizeConnectionMethodConfig(connectionMethodForConnection(app, { ...existing, config }), asRecord(config.methodConfig));
@@ -4959,12 +4991,12 @@ export function toolAccessService(
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
       ]);
       await managementContext?.reauthorize();
-      const write = (database: Db) => database
-        .update(toolConnections)
+      const write = async (database: Db) => {
+        const rows = await database.update(toolConnections)
         .set({
           name: input.name ?? existing.name,
-          status: input.status ?? existing.status,
-          enabled: input.enabled ?? existing.enabled,
+          status: input.status,
+          enabled: input.enabled,
           ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
           config,
           transportConfig: isGoogleSheetsConnectionConfig(config)
@@ -4976,8 +5008,13 @@ export function toolAccessService(
           credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
           updatedAt: new Date(),
         })
-        .where(eq(toolConnections.id, connectionId))
+        .where(and(eq(toolConnections.id, connectionId),
+          (asRecord(existing.config.githubPatGitAccess).enabled === true || asRecord(nextConsent).enabled === true)
+            ? sql`${toolConnections.config} = ${JSON.stringify(existing.config)}::jsonb` : undefined))
         .returning();
+        if (!rows.length) throw conflict("Connection settings changed; retry the update");
+        return rows;
+      };
       const [row] = existing.transport === "chat_sdk"
         ? await db.transaction(async tx => {
             await notifyChatEndpointWork(tx, existing.id, existing.companyId);

@@ -151,6 +151,15 @@ or callback transport selection.
 
 Scripts that previously read a persistent `GH_TOKEN` must use managed `git`, `gh`, or GitHub gateway tools. Managed execution skips legacy GitHub token bindings in agent, environment, project, and routine configuration before secret preflight. Configure personal or dedicated access through the GitHub connection instead. Directly invoking an unmanaged executable or retaining a token obtained during an earlier invocation is outside the managed invocation contract.
 
+An existing GitHub `mcp-key` PAT can use these same launchers after its human
+personal-grant owner explicitly enables
+[`githubPatGitAccess`](connections/GITHUB.md#personal-access-tokens-for-native-git)
+for that exact grant. It is off by default: installing an MCP connection is not
+consent to export its token to shell commands. Account identity comes from a
+bounded authenticated GitHub `/user` read, not App installation metadata. The
+broker retains its accepted-identity, owner, membership, installation-target and
+trust checks; failed PAT acquisition never falls through to host authentication.
+
 ## Legacy hosts and networking
 
 When no managed GitHub connection is installed for an agent, standard-trust

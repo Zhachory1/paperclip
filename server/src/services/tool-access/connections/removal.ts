@@ -636,17 +636,19 @@ async function removeConnection(
 
     const credentialRefsCleared =
       connection.credentialRefs.length + connection.credentialSecretRefs.length;
-    const [cleared] = await db
-      .update(toolConnections)
-      .set({
+    const [cleared] = await db.transaction(async tx => {
+      const [current] = await tx.select().from(toolConnections).where(and(
+        eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId),
+      )).for("update");
+      if (!current) return [];
+      return tx.update(toolConnections).set({
         credentialRefs: [],
         credentialSecretRefs: [],
-        config: withoutInlineOAuthTokens(connection.config),
-        transportConfig: withoutInlineOAuthTokens(connection.transportConfig),
+        config: withoutInlineOAuthTokens(current.config),
+        transportConfig: withoutInlineOAuthTokens(current.transportConfig),
         updatedAt: now,
-      })
-      .where(eq(toolConnections.id, connection.id))
-      .returning();
+      }).where(eq(toolConnections.id, connection.id)).returning();
+    });
     if (
       grantRows.some((grant) => (grant.credentialSecretRefs ?? []).length > 0)
     ) {
