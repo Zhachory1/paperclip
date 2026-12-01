@@ -3387,16 +3387,21 @@ export function createToolGatewayService(
    * Decides access for each tool of one listing. All decisions of the listing
    * share one actor and run context, so they share one read cache: a listing
    * reads the agent, run, profiles and policies once, not once per tool.
+   * Only metadata listings opt into discovery; callers that read connection
+   * content or prepare runtime resources keep concrete decisions.
    */
   async function decideToolsForListing<T extends ToolGatewayDescriptor>(
     tools: readonly T[],
     inputForTool: (tool: T) => ToolAccessDecisionInput,
-    cache: ToolAccessDecisionCache = createToolAccessDecisionCache(),
-    signal?: AbortSignal,
+    { cache = createToolAccessDecisionCache(), signal, discovery }: {
+      cache?: ToolAccessDecisionCache;
+      signal?: AbortSignal;
+      discovery?: true;
+    } = {},
   ): Promise<Array<{ tool: T; decision: ToolAccessDecision }>> {
     return mapWithConcurrency(tools, LISTING_DECISION_CONCURRENCY, async (tool) => ({
       tool,
-      decision: await policyService.decide(inputForTool(tool), { cache }),
+      decision: await policyService.decide(inputForTool(tool), { cache, discovery }),
     }), signal);
   }
 
@@ -3583,8 +3588,8 @@ export function createToolGatewayService(
     const tools = (await connectionToolsForContext(session)).filter(
       isOnDemandRemoteTool,
     );
-    const decisions = await decideToolsForListing(tools, (tool) =>
-      policyInputForTool({ session, tool }),
+    const decisions = await decideToolsForListing(
+      tools, (tool) => policyInputForTool({ session, tool }), { discovery: true },
     );
     return decisions
       .filter(
@@ -3704,8 +3709,7 @@ export function createToolGatewayService(
     const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
       tools,
       (tool) => policyInputForTool({ session, tool }),
-      decisionCache,
-      signal,
+      { cache: decisionCache, signal, discovery: true },
     ));
     const visibleTools = decisions
       .filter(
@@ -3729,8 +3733,7 @@ export function createToolGatewayService(
       const targetDecisions = await measureRunPhase("connectors.discovery.on_demand_policy", () => decideToolsForListing(
         onDemandTargets,
         (tool) => policyInputForTool({ session, tool }),
-        decisionCache,
-        signal,
+        { cache: decisionCache, signal, discovery: true },
       ));
       if (
         targetDecisions.some(
@@ -11960,6 +11963,7 @@ export function createToolGatewayService(
           agentId: input.agentId,
           tool,
         }),
+        { discovery: true },
       );
       const visibleTools = decisions
         .filter(

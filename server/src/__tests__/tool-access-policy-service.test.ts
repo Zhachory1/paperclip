@@ -1487,6 +1487,87 @@ describeEmbeddedPostgres("tool access policy service", () => {
     });
   });
 
+  it("does not treat argument-dependent excludes or blocks as unconditional during discovery", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const profile = await db.insert(toolProfiles).values({
+      companyId: company.id, profileKey: `profile-${randomUUID()}`, name: "Guarded send", defaultAction: "deny",
+    }).returning().then((rows) => rows[0]!);
+    await db.insert(toolProfileBindings).values(agentProfileBindingRow(company, profile, agent));
+    const entry = { companyId: company.id, profileId: profile.id, selectorType: "tool_name" as const, toolName: "send_email" };
+    const [exclude] = await db.insert(toolProfileEntries).values([
+      { ...entry, effect: "exclude", conditions: { arguments: { fieldAbsent: ["subject"] } } },
+      { ...entry, effect: "include", conditions: { arguments: { fieldExists: ["subject"] } } },
+    ]).returning();
+    const [block] = await db.insert(toolPolicies).values({
+      companyId: company.id, name: "Missing recipient", policyType: "block",
+      selectors: { toolName: "send_email" }, conditions: { arguments: { fieldAbsent: ["to"] } },
+    }).returning();
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const argumentsForCall = { to: "fixture@example.test", subject: "Fixture" };
+    const call = (args: Record<string, unknown>) => svc.decide({ ...input, request: { ...input.request, arguments: args } });
+    const discover = () => svc.decide(input, { discovery: true });
+    expect(await discover()).toMatchObject({ decision: "allow", reasonCode: "allow_profile" });
+    expect(await call({ subject: "Fixture" })).toMatchObject({ decision: "deny", reasonCode: "deny_policy_block" });
+    expect(await call({ to: "fixture@example.test" })).toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+    expect(await call(argumentsForCall)).toMatchObject({ decision: "allow" });
+
+    await db.update(toolPolicies).set({ conditions: null }).where(eq(toolPolicies.id, block!.id));
+    expect(await discover()).toMatchObject({ decision: "deny", reasonCode: "deny_policy_block" });
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, block!.id));
+    await db.update(toolProfileEntries).set({ conditions: null }).where(eq(toolProfileEntries.id, exclude!.id));
+    expect(await discover()).toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+  });
+
+  it("preserves broad grants in discovery when a profile exclude depends on arguments", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const profile = await db.insert(toolProfiles).values({
+      companyId: company.id, profileKey: `profile-${randomUUID()}`, name: "Guarded send", defaultAction: "deny",
+    }).returning().then((rows) => rows[0]!);
+    await db.insert(toolProfileBindings).values(agentProfileBindingRow(company, profile, agent));
+    await db.insert(principalPermissionGrants).values({ ...sendEmailGrantRow(company, agent), scope: {} });
+    const [exclude] = await db.insert(toolProfileEntries).values({
+      companyId: company.id, profileId: profile.id, selectorType: "tool_name", toolName: "send_email",
+      effect: "exclude", conditions: { arguments: { fieldAbsent: ["subject"] } },
+    }).returning();
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const withSubject = { ...input, request: { ...input.request, arguments: { subject: "Fixture" } } };
+    await expect(svc.decide(input)).resolves.toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+    await expect(svc.decide(withSubject)).resolves.toMatchObject({ decision: "allow", reasonCode: "allow_explicit_grant" });
+    await expect(svc.decide(input, { discovery: true })).resolves.toMatchObject({ decision: "allow", reasonCode: "allow_explicit_grant" });
+
+    await db.update(toolProfileEntries).set({ selectorType: "connection", connectionId: connection.id, toolName: null })
+      .where(eq(toolProfileEntries.id, exclude!.id));
+    await expect(svc.decide(input, { discovery: true })).resolves.toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+
+    await db.update(toolProfileEntries).set({ selectorType: "tool_name", connectionId: null, toolName: "send_email", conditions: null })
+      .where(eq(toolProfileEntries.id, exclude!.id));
+    await expect(svc.decide(input, { discovery: true })).resolves.toMatchObject({ decision: "deny", reasonCode: "deny_default" });
+  });
+
+  it.each(["allow", "require_approval"] as const)("does not discover a tool through an invalid regex in a %s policy", async (policyType) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const [, block] = await db.insert(toolPolicies).values([
+      { ...reviewSendPolicyRow(company, "Invalid subject pattern"), policyType, priority: 1,
+        conditions: { arguments: { fieldMatches: { subject: "[" } } } },
+      { ...reviewSendPolicyRow(company, "Fallback block"), policyType: "block", priority: 2 },
+    ]).returning();
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+    const denial = { decision: "deny", reasonCode: "deny_policy_block", matchedPolicyIds: [block!.id] };
+    await expect(svc.decide({
+      ...input, request: { ...input.request, arguments: { subject: "Fixture" } },
+    })).resolves.toMatchObject(denial);
+    await expect(svc.decide(input, { discovery: true })).resolves.toMatchObject(denial);
+  });
+
   it("fails closed for legacy condition-bearing policies", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -1515,6 +1596,9 @@ describeEmbeddedPostgres("tool access policy service", () => {
       reasonCode: "deny_policy_block",
       matchedPolicyIds: [policy!.id],
     });
+    await expect(toolAccessPolicyService(db).decide(
+      sendEmailDecisionInput(company, agent, connection, catalogEntry), { discovery: true },
+    )).resolves.toMatchObject({ decision: "deny", matchedPolicyIds: [policy!.id] });
   });
 
   it("fails closed for legacy rate-limit policies with invalid config", async () => {
