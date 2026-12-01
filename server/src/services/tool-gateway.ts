@@ -393,7 +393,7 @@ const DEFAULT_MCP_GATEWAY_PROTOCOL_LIMITS: McpGatewayProtocolLimitOptions = {
   sessionSetup: { windowMs: 60 * 1000, max: 30 },
 };
 const TOOL_APPROVAL_DESCRIPTION_SUFFIX =
-  "Requires human approval: calling it posts an approval card on your task and you will be woken with the result once decided.";
+  "Matching calls may require human approval. If a call posts an approval card on your task, you will be woken with the result once decided.";
 
 export type ToolGatewayProviderType =
   | "mcp_http_fixture"
@@ -3391,12 +3391,15 @@ export function createToolGatewayService(
   async function decideToolsForListing<T extends ToolGatewayDescriptor>(
     tools: readonly T[],
     inputForTool: (tool: T) => ToolAccessDecisionInput,
-    cache: ToolAccessDecisionCache = createToolAccessDecisionCache(),
-    signal?: AbortSignal,
+    { cache = createToolAccessDecisionCache(), signal, discovery }: {
+      cache?: ToolAccessDecisionCache;
+      signal?: AbortSignal;
+      discovery?: true;
+    } = {},
   ): Promise<Array<{ tool: T; decision: ToolAccessDecision }>> {
     return mapWithConcurrency(tools, LISTING_DECISION_CONCURRENCY, async (tool) => ({
       tool,
-      decision: await policyService.decide(inputForTool(tool), { cache }),
+      decision: await policyService.decide(inputForTool(tool), { cache, discovery }),
     }), signal);
   }
 
@@ -3583,8 +3586,8 @@ export function createToolGatewayService(
     const tools = (await connectionToolsForContext(session)).filter(
       isOnDemandRemoteTool,
     );
-    const decisions = await decideToolsForListing(tools, (tool) =>
-      policyInputForTool({ session, tool }),
+    const decisions = await decideToolsForListing(
+      tools, (tool) => policyInputForTool({ session, tool }), { discovery: true },
     );
     return decisions
       .filter(
@@ -3704,8 +3707,7 @@ export function createToolGatewayService(
     const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
       tools,
       (tool) => policyInputForTool({ session, tool }),
-      decisionCache,
-      signal,
+      { cache: decisionCache, signal, discovery: true },
     ));
     const visibleTools = decisions
       .filter(
@@ -3729,8 +3731,7 @@ export function createToolGatewayService(
       const targetDecisions = await measureRunPhase("connectors.discovery.on_demand_policy", () => decideToolsForListing(
         onDemandTargets,
         (tool) => policyInputForTool({ session, tool }),
-        decisionCache,
-        signal,
+        { cache: decisionCache, signal, discovery: true },
       ));
       if (
         targetDecisions.some(
@@ -11960,6 +11961,7 @@ export function createToolGatewayService(
           agentId: input.agentId,
           tool,
         }),
+        { discovery: true },
       );
       const visibleTools = decisions
         .filter(
